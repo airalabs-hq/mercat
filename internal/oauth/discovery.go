@@ -1,0 +1,236 @@
+package oauth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// ProtectedResourceMetadata represents RFC 9728 OAuth Protected Resource metadata.
+type ProtectedResourceMetadata struct {
+	Resource               string   `json:"resource"`
+	AuthorizationServers   []string `json:"authorization_servers"`
+	ScopesSupported        []string `json:"scopes_supported"`
+	BearerMethodsSupported []string `json:"bearer_methods_supported"`
+}
+
+// AuthServerMetadata represents RFC 8414 OAuth Authorization Server metadata.
+type AuthServerMetadata struct {
+	Issuer                            string   `json:"issuer"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	RegistrationEndpoint              string   `json:"registration_endpoint,omitempty"`
+	RevocationEndpoint                string   `json:"revocation_endpoint,omitempty"`
+	JWKSUri                           string   `json:"jwks_uri,omitempty"`
+	ScopesSupported                   []string `json:"scopes_supported,omitempty"`
+	ResponseTypesSupported            []string `json:"response_types_supported,omitempty"`
+	GrantTypesSupported               []string `json:"grant_types_supported,omitempty"`
+	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported,omitempty"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+}
+
+// ProbeResult captures live standard RFC 9728 / RFC 8414 & MCP initialize probe metadata.
+type ProbeResult struct {
+	Endpoint          string                     `json:"endpoint"`
+	HTTPStatus        int                        `json:"http_status"`
+	WWWAuthenticate   string                     `json:"www_authenticate,omitempty"`
+	ResourceMetadata  string                     `json:"resource_metadata_url,omitempty"`
+	ChallengeScope    string                     `json:"challenge_scope,omitempty"`
+	ProtectedResource *ProtectedResourceMetadata `json:"protected_resource,omitempty"`
+	AuthServer        *AuthServerMetadata        `json:"auth_server,omitempty"`
+	SupportsPKCES256  bool                       `json:"supports_pkce_s256"`
+	SupportsDCR       bool                       `json:"supports_dcr"`
+	DiscoveryError    string                     `json:"discovery_error,omitempty"`
+}
+
+// ParseWWWAuthenticate extracts key="value" parameters from a Bearer WWW-Authenticate header.
+func ParseWWWAuthenticate(header string) map[string]string {
+	out := make(map[string]string)
+	s := strings.TrimSpace(header)
+	if len(s) >= 6 && strings.EqualFold(s[:6], "Bearer") {
+		s = strings.TrimSpace(s[6:])
+	}
+	for len(s) > 0 {
+		eq := strings.IndexByte(s, '=')
+		if eq <= 0 {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(s[:eq]))
+		s = strings.TrimSpace(s[eq+1:])
+		var val string
+		if strings.HasPrefix(s, `"`) {
+			s = s[1:]
+			end := strings.IndexByte(s, '"')
+			if end < 0 {
+				val = s
+				s = ""
+			} else {
+				val = s[:end]
+				s = strings.TrimLeft(s[end+1:], " ,")
+			}
+		} else {
+			comma := strings.IndexByte(s, ',')
+			if comma < 0 {
+				val = strings.TrimSpace(s)
+				s = ""
+			} else {
+				val = strings.TrimSpace(s[:comma])
+				s = strings.TrimSpace(s[comma+1:])
+			}
+		}
+		if key != "" && val != "" {
+			out[key] = val
+		}
+	}
+	return out
+}
+
+// Discover performs standard read-only RFC 9728 + RFC 8414 OAuth discovery for an MCP endpoint.
+func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) (*ProbeResult, error) {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 12 * time.Second}
+	}
+	res := &ProbeResult{Endpoint: mcpEndpoint}
+
+	// Step 1: Standard unauthenticated MCP initialize probe to inspect WWW-Authenticate challenge.
+	initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mercat","version":"0.1.0"}}}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, mcpEndpoint, bytes.NewReader(initBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		res.DiscoveryError = err.Error()
+		return res, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	res.HTTPStatus = resp.StatusCode
+	res.WWWAuthenticate = resp.Header.Get("WWW-Authenticate")
+	params := ParseWWWAuthenticate(res.WWWAuthenticate)
+	res.ResourceMetadata = params["resource_metadata"]
+	res.ChallengeScope = params["scope"]
+
+	// Step 2: Fetch Protected Resource Metadata (RFC 9728).
+	prmCandidates := protectedResourceCandidates(mcpEndpoint, res.ResourceMetadata)
+	for _, u := range prmCandidates {
+		var prm ProtectedResourceMetadata
+		if fetchJSON(ctx, httpClient, u, &prm) == nil && (prm.Resource != "" || len(prm.AuthorizationServers) > 0) {
+			res.ProtectedResource = &prm
+			if res.ResourceMetadata == "" {
+				res.ResourceMetadata = u
+			}
+			break
+		}
+	}
+
+	// Step 3: Fetch Authorization Server Metadata (RFC 8414, including path-insertion for issuers like mcp.swiggy.com/auth).
+	var issuerBase string
+	if res.ProtectedResource != nil && len(res.ProtectedResource.AuthorizationServers) > 0 {
+		issuerBase = res.ProtectedResource.AuthorizationServers[0]
+	} else if u, err := url.Parse(mcpEndpoint); err == nil {
+		issuerBase = u.Scheme + "://" + u.Host
+	}
+
+	for _, u := range authServerCandidates(issuerBase) {
+		var asm AuthServerMetadata
+		if fetchJSON(ctx, httpClient, u, &asm) == nil && asm.AuthorizationEndpoint != "" && asm.TokenEndpoint != "" {
+			res.AuthServer = &asm
+			res.SupportsDCR = strings.TrimSpace(asm.RegistrationEndpoint) != ""
+			for _, m := range asm.CodeChallengeMethodsSupported {
+				if strings.EqualFold(m, "S256") {
+					res.SupportsPKCES256 = true
+					break
+				}
+			}
+			break
+		}
+	}
+
+	if res.AuthServer == nil && res.HTTPStatus == http.StatusUnauthorized {
+		res.DiscoveryError = "authorization server metadata not found via RFC 8414"
+	}
+	return res, nil
+}
+
+func protectedResourceCandidates(mcpEndpoint, explicit string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	add(explicit)
+	u, err := url.Parse(mcpEndpoint)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return out
+	}
+	origin := u.Scheme + "://" + u.Host
+	p := strings.TrimRight(u.Path, "/")
+	if p != "" && p != "/" {
+		add(origin + "/.well-known/oauth-protected-resource" + p)
+	}
+	add(origin + "/.well-known/oauth-protected-resource")
+	return out
+}
+
+func authServerCandidates(issuer string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	u, err := url.Parse(strings.TrimSpace(issuer))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return out
+	}
+	origin := u.Scheme + "://" + u.Host
+	p := strings.TrimRight(u.Path, "/")
+	if p != "" && p != "/" {
+		// RFC 8414 Section 3.1: insert well-known suffix between host and issuer path (e.g. mcp.swiggy.com/auth).
+		add(origin + "/.well-known/oauth-authorization-server" + p)
+		add(origin + "/.well-known/openid-configuration" + p)
+		add(origin + p + "/.well-known/oauth-authorization-server")
+	}
+	add(origin + "/.well-known/oauth-authorization-server")
+	add(origin + "/.well-known/openid-configuration")
+	return out
+}
+
+func fetchJSON(ctx context.Context, client *http.Client, targetURL string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, dst)
+}
