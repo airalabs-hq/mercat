@@ -1,0 +1,23 @@
+# Binaries & build artifacts
+/mercat
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Local runtime state & vaults (never commit tokens or keys)
+*.enc
+*.key
+*.db
+*.jsonl
+.mercat/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local toolchain install
+/gcloud init/
