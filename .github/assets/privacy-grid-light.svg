@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 266" width="920" height="266" fill="none" role="img" aria-label="mercat privacy and spend firewall guarantees">
+
+<rect x="1" y="1" width="298" height="126" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="19" y="17" width="34" height="34" rx="10" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(27, 25) scale(0.75)"><path fill="#14161A" opacity=".5" d="M12 2L4 5.5v6.2c0 5.1 3.4 9.5 8 10.8 4.6-1.3 8-5.7 8-10.8V5.5L12 2z"/><path d="M9.2 12.2l1.9 1.9 3.8-4.2" stroke="#14161A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="65" y="39" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600" letter-spacing="-0.015em">Safe by default</text>
+<text x="19" y="81" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">Read, compare, and draft carts run freely.</text>
+<text x="19" y="100" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">Paid checkouts stay hard-blocked.</text>
+<rect x="311" y="1" width="298" height="126" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="329" y="17" width="34" height="34" rx="10" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(337, 25) scale(0.75)"><circle cx="8.5" cy="14.5" r="4.5" fill="#14161A" opacity=".5"/><path d="M12 11l7-7m0 0h-3.5m3.5 0v3.5" stroke="#14161A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="375" y="39" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600" letter-spacing="-0.015em">Cart-pinned tokens</text>
+<text x="329" y="81" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">Single-use tokens bind provider, SHA-256</text>
+<text x="329" y="100" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">cart digest, spend cap, and address.</text>
+<rect x="621" y="1" width="298" height="126" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="639" y="17" width="34" height="34" rx="10" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(647, 25) scale(0.75)"><rect x="3" y="5" width="18" height="14" rx="4" fill="#14161A" opacity=".5"/><path d="M8 10h8M8 14h5" stroke="#14161A" stroke-width="2" stroke-linecap="round"/></g>
+<text x="685" y="39" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600" letter-spacing="-0.015em">Spend &amp; address caps</text>
+<text x="639" y="81" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">Enforces max INR caps and live upstream</text>
+<text x="639" y="100" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">delivery addresses (blocks tag spoofing).</text>
+<rect x="1" y="139" width="298" height="126" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="19" y="155" width="34" height="34" rx="10" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(27, 163) scale(0.75)"><rect x="3" y="4" width="18" height="16" rx="4" fill="#14161A" opacity=".5"/><path d="M7.5 10l2.5 2-2.5 2M12 14h4.5" stroke="#14161A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="65" y="177" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600" letter-spacing="-0.015em">CLI &amp; ACP-only unlock</text>
+<text x="19" y="219" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">Raising caps, editing addresses, and</text>
+<text x="19" y="238" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">approvals sync live without daemon restart.</text>
+<rect x="311" y="139" width="298" height="126" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="329" y="155" width="34" height="34" rx="10" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(337, 163) scale(0.75)"><rect x="4" y="10" width="16" height="11" rx="3.5" fill="#14161A" opacity=".5"/><path d="M8 10V7a4 4 0 1 1 8 0v3" stroke="#14161A" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="15.5" r="1.5" fill="#14161A"/></g>
+<text x="375" y="177" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600" letter-spacing="-0.015em">0600 AES-GCM vault</text>
+<text x="329" y="219" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">OAuth 2.1 PKCE tokens and client IDs</text>
+<text x="329" y="238" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">stay encrypted inside ~/.mercat/.</text>
+<rect x="621" y="139" width="298" height="126" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="639" y="155" width="34" height="34" rx="10" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(647, 163) scale(0.75)"><rect x="2.5" y="3.5" width="19" height="17" rx="4" fill="#14161A" opacity=".5"/><path d="M9 9l-3 3 3 3M15 9l3 3-3 3" stroke="#14161A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="685" y="177" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600" letter-spacing="-0.015em">Prompt isolation</text>
+<text x="639" y="219" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">Merchant output scrubs OTPs/PANs and</text>
+<text x="639" y="238" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.4">wraps text in &lt;mercat_vendor_data&gt;.</text>
+</svg>
