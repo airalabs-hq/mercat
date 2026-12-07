@@ -1,0 +1,26 @@
+{
+  "version": "0.1.0",
+  "description": "Token-optimized, firewall-gated Indian food, grocery & dine-in MCP hub",
+  "homepage": "https://github.com/airalabs-hq/mercat",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/airalabs-hq/mercat/releases/download/v0.1.0/mercat_windows_amd64.zip",
+      "hash": "SHA256_WINDOWS_AMD64"
+    }
+  },
+  "bin": "mercat.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/airalabs-hq/mercat/releases/download/v$version/mercat_windows_amd64.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/checksums.txt"
+    }
+  },
+  "notes": [
+    "Run `mercat connect --agent auto` to wire local AI agents, then `mercat connect swiggy` / `zomato` / `zepto`."
+  ]
+}
