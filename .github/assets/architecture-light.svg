@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 316" width="920" height="316" fill="none" role="img" aria-label="mercat local MCP architecture">
+
+<rect x="1" y="20" width="216" height="276" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<text x="109" y="50" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="600" letter-spacing="0.08em">UPSTREAM MCPS</text>
+<text x="109" y="75" text-anchor="middle" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="15.5" font-weight="600">India Commerce</text>
+<line x1="21" y1="95" x2="197" y2="95" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="21" y="116" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12">Swiggy (4 MCPs)</text>
+<text x="197" y="116" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500">/food · /im</text>
+<line x1="21" y1="126" x2="197" y2="126" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="21" y="147" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12">Zomato</text>
+<text x="197" y="147" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500">/mcp</text>
+<line x1="21" y1="157" x2="197" y2="157" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="21" y="178" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12">Zepto</text>
+<text x="197" y="178" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500">/mcp</text>
+<line x1="21" y1="188" x2="197" y2="188" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="21" y="209" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12">Amazon India</text>
+<text x="197" y="209" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500">adapter</text>
+<line x1="21" y1="219" x2="197" y2="219" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="21" y="240" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12">Flipkart</text>
+<text x="197" y="240" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500">adapter</text>
+<line x1="21" y1="250" x2="197" y2="250" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="21" y="271" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12">Blinkit</text>
+<text x="197" y="271" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500">adapter</text>
+<text x="251" y="144" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9" font-weight="600" letter-spacing="0.06em">OAUTH 2.1</text>
+<line x1="224" y1="158" x2="278" y2="158" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35"/>
+<path d="M272 153.5 L278.5 158 L272 162.5" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M230 153.5 L223.5 158 L230 162.5" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="285" y="1" width="342" height="314" rx="20" fill="#FFFFFF" stroke="#D8DDE6" stroke-opacity="1" stroke-width="1"/>
+
+<rect x="436" y="18" width="40" height="40" rx="12" fill="#FFFFFF" stroke="#E2E6EE" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(442.5, 24.5) scale(0.56)">
+      <defs>
+        <linearGradient id="archL-hub-ic-bag" x1="10" y1="15" x2="38" y2="43" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#23262E"/>
+          <stop offset="100%" stop-color="#101114"/>
+        </linearGradient>
+      </defs>
+      <path d="M17.2 16.5 V12.6 C17.2 8.7 20.2 6.0 24 6.0 C27.8 6.0 30.8 8.7 30.8 12.6 V16.5" stroke="#5C606A" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M12.2 15.8 H35.8 C37.2 15.8 38.3 16.8 38.5 18.2 L40.4 36.8 C40.7 39.8 38.4 42.4 35.4 42.4 H12.6 C9.6 42.4 7.3 39.8 7.6 36.8 L9.5 18.2 C9.7 16.8 10.8 15.8 12.2 15.8 Z" fill="url(#archL-hub-ic-bag)"/>
+      <path d="M14.5 22.8 H33.5" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2.0" stroke-linecap="round"/>
+    </g>
+<text x="456" y="83" text-anchor="middle" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="16" font-weight="600" letter-spacing="-0.02em">mercat serve</text>
+<text x="456" y="103" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">127.0.0.1:18743 · /mcp · /acp</text>
+<line x1="307" y1="122" x2="605" y2="122" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(307, 133) scale(0.66667)"><path fill="#14161A" opacity=".5" d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3H4V6zM4 11h16v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7z"/><circle cx="7.5" cy="14.5" r="1.2" fill="#14161A"/><path d="M11 14.5h5" stroke="#14161A" stroke-width="1.6" stroke-linecap="round"/></g>
+<text x="331" y="145" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500">Dynamic MCP Client</text>
+<text x="605" y="145" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">tools/list cache</text>
+<line x1="307" y1="159" x2="605" y2="159" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(307, 170) scale(0.66667)"><rect x="3" y="10" width="5" height="10" rx="1.5" fill="#14161A" opacity=".5"/><rect x="10" y="4" width="5" height="16" rx="1.5" fill="#14161A"/><rect x="17" y="7" width="4" height="13" rx="1.5" fill="#14161A" opacity=".5"/></g>
+<text x="331" y="182" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500">Parallel Compare</text>
+<text x="605" y="182" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">landed · Rs/kg</text>
+<line x1="307" y1="196" x2="605" y2="196" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(307, 207) scale(0.66667)"><rect x="3" y="5" width="18" height="14" rx="3.5" fill="#14161A" opacity=".5"/><path d="M7.5 10h9M7.5 14h6" stroke="#14161A" stroke-width="1.8" stroke-linecap="round"/></g>
+<text x="331" y="219" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500">Compact Stripper</text>
+<text x="605" y="219" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">89.5% fewer tok</text>
+<line x1="307" y1="233" x2="605" y2="233" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(307, 244) scale(0.66667)"><path fill="#14161A" opacity=".5" d="M12 2L4 5.5v6.2c0 5.1 3.4 9.5 8 10.8 4.6-1.3 8-5.7 8-10.8V5.5L12 2z"/><path d="M9.2 12.2l1.9 1.9 3.8-4.2" stroke="#14161A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="331" y="256" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500">Spend Firewall</text>
+<text x="605" y="256" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">cart pin + cap</text>
+<line x1="307" y1="270" x2="605" y2="270" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<g transform="translate(307, 281) scale(0.66667)"><rect x="4" y="10" width="16" height="11" rx="3" fill="#14161A" opacity=".5"/><path d="M8 10V7a4 4 0 1 1 8 0v3" stroke="#14161A" stroke-width="1.8" stroke-linecap="round"/></g>
+<text x="331" y="293" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12.5" font-weight="500">AES-GCM Vault</text>
+<text x="605" y="293" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">0600 local</text>
+<path d="M627 128 C660 128, 658 76, 689 76" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35"/>
+<path d="M683 71.5 L689.5 76 L683 80.5" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="655" y="70" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="600" letter-spacing="0.06em">HTTP</text>
+<path d="M627 188 C660 188, 658 240, 689 240" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35"/>
+<path d="M683 235.5 L689.5 240 L683 244.5" stroke="#BFC5D2" stroke-opacity="1" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="655" y="255" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="600" letter-spacing="0.06em">STDIO</text>
+<rect x="695" y="1" width="224" height="150" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<text x="807" y="28" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="600" letter-spacing="0.08em">STREAMABLE HTTP + ACP</text>
+<text x="807" y="54" text-anchor="middle" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600">5 HTTP + AiRA App</text>
+<text x="807" y="78" text-anchor="middle" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5">Claude Code · Cursor · VS Code</text>
+<text x="807" y="95" text-anchor="middle" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5">Gemini CLI · agy acp Cards</text>
+<line x1="715" y1="112" x2="899" y2="112" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="807" y="134" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5">/mcp · /events · /acp/decide</text>
+<rect x="695" y="165" width="224" height="150" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+
+<text x="807" y="192" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="600" letter-spacing="0.08em">SELF-HEALING STDIO</text>
+<text x="807" y="218" text-anchor="middle" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="14.5" font-weight="600">13 stdio Hosts</text>
+<text x="807" y="242" text-anchor="middle" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5">Antigravity · Codex · Desktop</text>
+<text x="807" y="259" text-anchor="middle" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5">Windsurf · Zed · +8 more</text>
+<line x1="715" y1="276" x2="899" y2="276" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+<text x="807" y="298" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5">mercat stdio · auto-start</text>
+</svg>
