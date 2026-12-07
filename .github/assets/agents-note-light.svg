@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 26" width="880" height="26" fill="none" role="img" aria-label="Using another MCP client? Run mercat connect --no-write --json to print a ready-to-paste config snippet.">
+  <text x="115.0" y="17" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="400">Using another MCP client? Run</text>
+  <text x="304.0" y="17" fill="#4A4E57" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12" font-weight="500">mercat connect --no-write --json</text>
+  <text x="539.0" y="17" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="400">to print a ready-to-paste config snippet.</text>
+</svg>
