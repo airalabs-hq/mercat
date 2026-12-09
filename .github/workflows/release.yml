@@ -14,10 +14,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - name: Resolve release version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ -z "$TAG" ] || [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.1.0")
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
       - name: Run vet & race tests
         run: |
@@ -28,14 +39,15 @@ jobs:
       - name: Build static binaries
         run: |
           mkdir -p dist
+          LDFLAGS="-s -w -X github.com/airalabs-hq/mercat/internal/version.Version=${RELEASE_VERSION}"
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
             os="${target%/*}"
             arch="${target#*/}"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o dist/mercat ./cmd/mercat
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" -o dist/mercat ./cmd/mercat
             tar -czf "dist/mercat_${os}_${arch}.tar.gz" -C dist mercat
             rm dist/mercat
           done
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mercat.exe ./cmd/mercat
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/mercat.exe ./cmd/mercat
           (cd dist && zip -q mercat_windows_amd64.zip mercat.exe && rm mercat.exe)
           (cd dist && sha256sum mercat_* > checksums.txt)
 
@@ -43,13 +55,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ -z "$TAG" ] || [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.1.0")
-          fi
-          sh ./packaging/render-manifests.sh "${TAG#v}" dist/checksums.txt dist
+          TAG="${RELEASE_TAG}"
+          sh ./packaging/render-manifests.sh "${RELEASE_VERSION}" dist/checksums.txt dist
+          sh ./packaging/generate-release-notes.sh "$TAG" "${GITHUB_REPOSITORY}" dist/RELEASE_NOTES.md dist/RELEASE_TITLE.txt
+          TITLE="$(cat dist/RELEASE_TITLE.txt)"
+          ASSETS=""
+          for f in dist/mercat_* dist/checksums.txt dist/mercat.rb dist/mercat.json; do
+            [ -f "$f" ] && ASSETS="$ASSETS $f"
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            # shellcheck disable=SC2086
+            gh release upload "$TAG" $ASSETS --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file dist/RELEASE_NOTES.md
           else
-            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+            # shellcheck disable=SC2086
+            gh release create "$TAG" $ASSETS --title "$TITLE" --notes-file dist/RELEASE_NOTES.md
           fi
