@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,10 +16,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/airalabs-hq/mercat/internal/filelock"
 	"github.com/airalabs-hq/mercat/internal/server"
+	"github.com/airalabs-hq/mercat/internal/version"
 )
 
 const DefaultBindAddr = "127.0.0.1:18743"
@@ -195,9 +197,31 @@ func LoadConfig(dataDir, bindAddr string) (*Config, error) {
 	if !explicit {
 		if m, err := ReadDaemonMeta(dataDir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
 			cfg.BindAddr = strings.TrimSpace(m.BindAddr)
+		} else if savedAddr := readSavedBindAddr(dataDir); savedAddr != "" {
+			cfg.BindAddr = savedAddr
 		}
 	}
 	return cfg, nil
+}
+
+func readSavedBindAddr(dataDir string) string {
+	raw, err := os.ReadFile(filepath.Join(dataDir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		BindAddr string `json:"bind_addr"`
+	}
+	if json.Unmarshal(raw, &c) == nil {
+		return strings.TrimSpace(c.BindAddr)
+	}
+	return ""
+}
+
+// SaveBindAddr persists a chosen loopback bind address in config.json so HTTP hosts remain synced across daemon restarts.
+func SaveBindAddr(dataDir, bindAddr string) error {
+	b, _ := json.MarshalIndent(map[string]string{"bind_addr": strings.TrimSpace(bindAddr)}, "", "  ")
+	return atomicWriteFile(filepath.Join(dataDir, "config.json"), append(b, '\n'), 0o600)
 }
 
 func (c *Config) TokensPath() string { return filepath.Join(c.DataDir, "tokens.json") }
@@ -207,19 +231,28 @@ func (c *Config) BaseURL() string    { return "http://" + c.BindAddr }
 func (c *Config) MCPURL() string     { return c.BaseURL() + "/mcp" }
 
 func LoadOrCreateTokens(dataDir string) (server.Tokens, error) {
-	p := filepath.Join(dataDir, "tokens.json")
-	if raw, err := os.ReadFile(p); err == nil {
-		var t server.Tokens
-		if json.Unmarshal(raw, &t) == nil && len(t.Full) >= 32 && len(t.ReadOnly) >= 32 {
-			return t, nil
-		}
-	}
-	t := server.Tokens{Full: randToken("mcr"), ReadOnly: randToken("mcr_ro")}
-	b, _ := json.MarshalIndent(t, "", "  ")
-	if err := atomicWriteFile(p, append(b, '\n'), 0o600); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return server.Tokens{}, err
 	}
-	return t, nil
+	p := filepath.Join(dataDir, "tokens.json")
+	var out server.Tokens
+	err := filelock.WithLock(filepath.Join(dataDir, "tokens.lock"), func() error {
+		if raw, err := os.ReadFile(p); err == nil {
+			var t server.Tokens
+			if json.Unmarshal(raw, &t) == nil && len(t.Full) >= 32 && len(t.ReadOnly) >= 32 {
+				out = t
+				return nil
+			}
+		}
+		t := server.Tokens{Full: randToken("mcr"), ReadOnly: randToken("mcr_ro")}
+		b, _ := json.MarshalIndent(t, "", "  ")
+		if err := atomicWriteFile(p, append(b, '\n'), 0o600); err != nil {
+			return err
+		}
+		out = t
+		return nil
+	})
+	return out, err
 }
 
 func randToken(prefix string) string {
@@ -327,69 +360,210 @@ func isAddrFree(addr string) bool {
 	return true
 }
 
-func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Health, bool, error) {
-	if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
-		if h.Version == "" || h.Version == server.Version {
-			return h, false, nil
+// ShutdownHTTPError reports a non-200 HTTP status returned by POST /shutdown.
+type ShutdownHTTPError struct {
+	StatusCode int
+}
+
+func (e *ShutdownHTTPError) Error() string {
+	return fmt.Sprintf("shutdown HTTP %d", e.StatusCode)
+}
+
+func isShutdownAuthRejected(err error) bool {
+	var shErr *ShutdownHTTPError
+	return errors.As(err, &shErr) && (shErr.StatusCode == http.StatusUnauthorized || shErr.StatusCode == http.StatusForbidden)
+}
+
+func isShutdownLegacy404(err error) bool {
+	var shErr *ShutdownHTTPError
+	return errors.As(err, &shErr) && shErr.StatusCode == http.StatusNotFound
+}
+
+// RequestShutdown asks a running mercat loopback daemon to shut down gracefully using its full Bearer token.
+func RequestShutdown(ctx context.Context, baseURL, fullToken string) error {
+	if strings.TrimSpace(fullToken) == "" {
+		return fmt.Errorf("missing bearer token for graceful shutdown")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/shutdown", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(fullToken))
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &ShutdownHTTPError{StatusCode: resp.StatusCode}
+	}
+	return nil
+}
+
+// StopDaemon gracefully stops a verified running mercat daemon on macOS, Linux, and Windows without signaling recycled or cross-profile PIDs.
+func StopDaemon(ctx context.Context, dataDir, bindAddr string) (string, error) {
+	m, mErr := ReadDaemonMeta(dataDir)
+	baseURL := "http://" + strings.TrimSpace(bindAddr)
+	if mErr == nil && strings.TrimSpace(m.BindAddr) != "" {
+		baseURL = "http://" + strings.TrimSpace(m.BindAddr)
+	}
+	if _, hErr := CheckHealth(ctx, baseURL); hErr != nil {
+		if mErr == nil {
+			RemoveDaemonMetaIfSelf(dataDir, m.PID)
+			return fmt.Sprintf("Cleaned up stale daemon metadata (pid %d was not responding at %s)", m.PID, baseURL), nil
 		}
-		if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && m.PID > 0 {
-			if proc, pErr := os.FindProcess(m.PID); pErr == nil {
-				_ = proc.Signal(syscall.SIGTERM)
+		return "", fmt.Errorf("no running mercat daemon found at %s", baseURL)
+	}
+
+	// 1. Prefer authenticated HTTP /shutdown (works identically on macOS, Linux, and Windows).
+	var shutErr error
+	if tokens, tErr := LoadOrCreateTokens(dataDir); tErr == nil {
+		shutErr = RequestShutdown(ctx, baseURL, tokens.Full)
+	} else {
+		shutErr = tErr
+	}
+	if isShutdownAuthRejected(shutErr) {
+		return "", fmt.Errorf("daemon at %s rejected this profile's bearer token (%v); refusing to signal unverified PID", baseURL, shutErr)
+	}
+	if shutErr == nil {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, hErr := CheckHealth(ctx, baseURL); hErr != nil {
+				if mErr == nil {
+					RemoveDaemonMetaIfSelf(dataDir, m.PID)
+					return fmt.Sprintf("Stopped mercat daemon (pid %d)", m.PID), nil
+				}
+				return "Stopped mercat daemon", nil
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+
+	// 2. Only fall back to OS signal when daemon metadata matches baseURL AND ownership was verified (200 OK or legacy 404).
+	metaMatchesURL := mErr == nil && m.PID > 0 && "http://"+strings.TrimSpace(m.BindAddr) == baseURL
+	if metaMatchesURL && (shutErr == nil || isShutdownLegacy404(shutErr)) {
+		if err := terminateProcess(m.PID); err != nil {
+			return "", fmt.Errorf("stop pid %d: %w", m.PID, err)
+		}
+		deadline2 := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline2) {
+			if _, hErr := CheckHealth(ctx, baseURL); hErr != nil {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		RemoveDaemonMetaIfSelf(dataDir, m.PID)
+		return fmt.Sprintf("Stopped mercat daemon (pid %d)", m.PID), nil
+	}
+	return "", fmt.Errorf("mercat daemon at %s did not stop cleanly (%v)", baseURL, shutErr)
+}
+
+func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Health, bool, error) {
+	// Fast path without lock when daemon is already healthy and version-matched.
+	if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil && (h.Version == "" || h.Version == version.Version) {
+		return h, false, nil
+	}
+	var (
+		health  *Health
+		started bool
+	)
+	err := filelock.WithLock(filepath.Join(cfg.DataDir, "daemon.lock"), func() error {
+		// Re-check inside lock so concurrent stdio hosts never spawn duplicate daemons.
+		if !cfg.ExplicitAddr {
+			if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && strings.TrimSpace(m.BindAddr) != "" {
+				cfg.BindAddr = strings.TrimSpace(m.BindAddr)
+			}
+		}
+		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+			if h.Version == "" || h.Version == version.Version {
+				health = h
+				return nil
+			}
+			// Gracefully stop outdated daemon version via authenticated /shutdown first.
+			var shutErr error
+			if tokens, tErr := LoadOrCreateTokens(cfg.DataDir); tErr == nil {
+				shutErr = RequestShutdown(ctx, cfg.BaseURL(), tokens.Full)
+			} else {
+				shutErr = tErr
+			}
+			if !isShutdownAuthRejected(shutErr) {
 				stopDeadline := time.Now().Add(2500 * time.Millisecond)
-				for time.Now().Before(stopDeadline) {
-					if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
-						break
+				stopped := false
+				if shutErr == nil {
+					for time.Now().Before(stopDeadline) {
+						if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
+							stopped = true
+							break
+						}
+						time.Sleep(40 * time.Millisecond)
 					}
-					time.Sleep(40 * time.Millisecond)
+				}
+				if !stopped && (shutErr == nil || isShutdownLegacy404(shutErr)) {
+					if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && m.PID > 0 && strings.TrimSpace(m.BindAddr) == cfg.BindAddr {
+						_ = terminateProcess(m.PID)
+						fbDeadline := time.Now().Add(1500 * time.Millisecond)
+						for time.Now().Before(fbDeadline) {
+							if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
+								break
+							}
+							time.Sleep(40 * time.Millisecond)
+						}
+					}
 				}
 			}
 		}
-	}
-	if !cfg.ExplicitAddr {
-		if picked, err := PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
-			cfg.BindAddr = picked
+		if !cfg.ExplicitAddr {
+			if picked, err := PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
+				cfg.BindAddr = picked
+				if picked != DefaultBindAddr {
+					_ = SaveBindAddr(cfg.DataDir, picked)
+				}
+			}
+		} else if !isAddrFree(cfg.BindAddr) {
+			return fmt.Errorf("address %s is already in use", cfg.BindAddr)
 		}
-	} else if !isAddrFree(cfg.BindAddr) {
-		return nil, false, fmt.Errorf("address %s is already in use", cfg.BindAddr)
-	}
-	if exePath == "" {
-		var err error
-		if exePath, err = os.Executable(); err != nil {
-			return nil, false, err
+		if exePath == "" {
+			var err error
+			if exePath, err = os.Executable(); err != nil {
+				return err
+			}
 		}
-	}
-	logFile, err := os.OpenFile(cfg.LogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, false, err
-	}
-	devNull, _ := os.Open(os.DevNull)
-	cmd := exec.Command(exePath, "serve", "--dir", cfg.DataDir, "--addr", cfg.BindAddr)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, logFile, logFile
-	detachProcess(cmd)
-	if err := cmd.Start(); err != nil {
+		logFile, err := os.OpenFile(cfg.LogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		devNull, _ := os.Open(os.DevNull)
+		cmd := exec.Command(exePath, "serve", "--dir", cfg.DataDir, "--addr", cfg.BindAddr)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, logFile, logFile
+		detachProcess(cmd)
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			if devNull != nil {
+				_ = devNull.Close()
+			}
+			return err
+		}
+		_ = cmd.Process.Release()
 		_ = logFile.Close()
 		if devNull != nil {
 			_ = devNull.Close()
 		}
-		return nil, false, err
-	}
-	_ = cmd.Process.Release()
-	_ = logFile.Close()
-	if devNull != nil {
-		_ = devNull.Close()
-	}
+		started = true
 
-	deadline := time.Now().Add(12 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return nil, true, ctx.Err()
+		deadline := time.Now().Add(12 * time.Second)
+		for time.Now().Before(deadline) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+				health = h
+				return nil
+			}
+			time.Sleep(40 * time.Millisecond)
 		}
-		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
-			return h, true, nil
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
-	return nil, true, fmt.Errorf("daemon failed to become healthy at %s (check %s)", cfg.BaseURL(), cfg.LogPath())
+		return fmt.Errorf("daemon failed to become healthy at %s (check %s)", cfg.BaseURL(), cfg.LogPath())
+	})
+	return health, started, err
 }
 
 func DetectInstalledTargets(home string) []string {
@@ -613,11 +787,11 @@ func normalizeTarget(t string) string {
 
 func antigravityMCPConfigPath(home string) string {
 	v2Path := filepath.Join(home, ".gemini", "config", "mcp_config.json")
-	if fileExists(v2Path) || dirExists(filepath.Join(home, ".gemini", "config")) {
+	if fileExists(v2Path) {
 		return v2Path
 	}
 	legacyPath := filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
-	if fileExists(legacyPath) {
+	if fileExists(legacyPath) || dirExists(filepath.Join(home, ".gemini", "antigravity")) {
 		return legacyPath
 	}
 	return v2Path
@@ -772,7 +946,8 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 	}
 	doc := map[string]any{}
 	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
+		cleaned := stripJSONC(raw)
+		if err := json.Unmarshal(cleaned, &doc); err != nil {
 			return fmt.Errorf("invalid JSON in %s: %w", path, err)
 		}
 	}
@@ -787,6 +962,88 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 		return err
 	}
 	return atomicWriteFile(path, append(out, '\n'), 0o600)
+}
+
+// stripJSONC removes // line comments, /* */ block comments (outside string literals), and trailing commas
+// so configs like Zed settings.json, VS Code mcp.json, and OpenCode opencode.json parse reliably.
+func stripJSONC(in []byte) []byte {
+	// Pass 1: strip // and /* */ comments while preserving string literals verbatim.
+	noComments := make([]byte, 0, len(in))
+	inStr := false
+	escaped := false
+	for i := 0; i < len(in); i++ {
+		c := in[i]
+		if inStr {
+			noComments = append(noComments, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			noComments = append(noComments, c)
+			continue
+		}
+		if c == '/' && i+1 < len(in) && in[i+1] == '/' {
+			i += 2
+			for i < len(in) && in[i] != '\n' {
+				i++
+			}
+			if i < len(in) {
+				noComments = append(noComments, '\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(in) && in[i+1] == '*' {
+			i += 2
+			for i+1 < len(in) && !(in[i] == '*' && in[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		noComments = append(noComments, c)
+	}
+
+	// Pass 2: strip trailing commas before '}' or ']' outside string literals.
+	out := make([]byte, 0, len(noComments))
+	inStr = false
+	escaped = false
+	for i := 0; i < len(noComments); i++ {
+		c := noComments[i]
+		if inStr {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out = append(out, c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(noComments) && (noComments[j] == ' ' || noComments[j] == '\t' || noComments[j] == '\r' || noComments[j] == '\n') {
+				j++
+			}
+			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 func upsertCodexTOML(path, serverName, profile, exePath, token string) error {
