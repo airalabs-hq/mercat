@@ -10,17 +10,17 @@
 <rect x="1" y="1" width="298" height="118" rx="20" fill="url(#bmD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
 <line x1="23" y1="2" x2="277" y2="2" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1"/>
 <text x="150" y="29" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">TOKEN SAVINGS</text>
-<text x="150" y="75" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">89.5<tspan fill="#8E939E" font-size="19" font-weight="400" dx="5">%</tspan></text>
-<text x="150" y="100" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">68,051 -&gt; 7,116 tokens</text>
+<text x="150" y="75" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">89.4<tspan fill="#8E939E" font-size="19" font-weight="400" dx="5">%</tspan></text>
+<text x="150" y="100" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">68,051 -&gt; 7,191 tokens</text>
 <rect x="311" y="1" width="298" height="118" rx="20" fill="url(#bmD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
 <line x1="333" y1="2" x2="587" y2="2" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1"/>
 <text x="460" y="29" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">TOOL DISCOVERY</text>
-<text x="460" y="75" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.110<tspan fill="#8E939E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
-<text x="460" y="100" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">tools/list · 4,556 B · 9 tools</text>
+<text x="460" y="75" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.144<tspan fill="#8E939E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
+<text x="460" y="100" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">tools/list · 4,698 B · 9 tools</text>
 <rect x="621" y="1" width="298" height="118" rx="20" fill="url(#bmD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
 <line x1="643" y1="2" x2="897" y2="2" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1"/>
 <text x="770" y="29" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">PARALLEL COMPARE</text>
-<text x="770" y="75" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.79<tspan fill="#8E939E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
+<text x="770" y="75" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">1.56<tspan fill="#8E939E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
 <text x="770" y="100" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">mercat_compare · 590 B</text>
 <rect x="1" y="133" width="918" height="257" rx="20" fill="url(#bmD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
 <line x1="23" y1="134" x2="897" y2="134" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1"/>
@@ -32,8 +32,8 @@
 <text x="115" y="193" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">tools/list</text>
 <rect x="237" y="185.5" width="330" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.08"/>
 <rect x="237" y="185.5" width="306" height="6" rx="3" fill="#F2F4F8"/>
-<text x="660" y="193" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5">31,128 -&gt; 2,245 tok</text>
-<text x="826" y="193" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">92.8% saved</text>
+<text x="660" y="193" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5">31,128 -&gt; 2,314 tok</text>
+<text x="826" y="193" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">92.6% saved</text>
 <line x1="24" y1="206" x2="896" y2="206" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
 <text x="115" y="228" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">food compare</text>
 <rect x="237" y="220.5" width="330" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.08"/>
@@ -56,12 +56,12 @@
 <text x="115" y="333" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">catalog (18 items)</text>
 <rect x="237" y="325.5" width="330" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.08"/>
 <rect x="237" y="325.5" width="280" height="6" rx="3" fill="#F2F4F8"/>
-<text x="660" y="333" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5">5,763 -&gt; 880 tok</text>
+<text x="660" y="333" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5">5,763 -&gt; 883 tok</text>
 <text x="826" y="333" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">84.7% saved</text>
 <line x1="24" y1="346" x2="896" y2="346" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
 <text x="115" y="368" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">cart breakdown</text>
 <rect x="237" y="360.5" width="330" height="6" rx="3" fill="#FFFFFF" fill-opacity="0.08"/>
-<rect x="237" y="360.5" width="274" height="6" rx="3" fill="#F2F4F8"/>
-<text x="660" y="368" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5">733 -&gt; 125 tok</text>
-<text x="826" y="368" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">82.9% saved</text>
+<rect x="237" y="360.5" width="272" height="6" rx="3" fill="#F2F4F8"/>
+<text x="660" y="368" text-anchor="middle" fill="#8E939E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5">733 -&gt; 128 tok</text>
+<text x="826" y="368" text-anchor="middle" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">82.5% saved</text>
 </svg>
