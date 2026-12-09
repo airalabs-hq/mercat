@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/airalabs-hq/mercat/internal/version"
 )
 
 // ProtectedResourceMetadata represents RFC 9728 OAuth Protected Resource metadata.
@@ -91,15 +93,54 @@ func ParseWWWAuthenticate(header string) map[string]string {
 	return out
 }
 
+// ValidateEndpointURL enforces safe HTTP(S) schemes and prevents HTTPS->HTTP downgrades or OS protocol handler abuse.
+// Loopback hosts (127.0.0.1, localhost, ::1) may use http://; all remote hosts must use https://.
+func ValidateEndpointURL(raw string, requireHTTPS bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid endpoint URL %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if requireHTTPS {
+			return fmt.Errorf("refusing non-HTTPS OAuth URL %q for HTTPS resource", raw)
+		}
+		if !isLoopback {
+			return fmt.Errorf("refusing insecure remote HTTP OAuth URL %q (HTTPS required)", raw)
+		}
+		return nil
+	default:
+		return fmt.Errorf("refusing disallowed URL scheme %q in %q", scheme, raw)
+	}
+}
+
 // Discover performs standard read-only RFC 9728 + RFC 8414 OAuth discovery for an MCP endpoint.
 func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) (*ProbeResult, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 12 * time.Second}
 	}
+	if err := ValidateEndpointURL(mcpEndpoint, false); err != nil {
+		return nil, err
+	}
+	requireHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(mcpEndpoint)), "https://")
 	res := &ProbeResult{Endpoint: mcpEndpoint}
 
 	// Step 1: Standard unauthenticated MCP initialize probe to inspect WWW-Authenticate challenge.
-	initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mercat","version":"0.1.0"}}}`)
+	initBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "mercat", "version": version.Version},
+		},
+	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, mcpEndpoint, bytes.NewReader(initBody))
 	if err != nil {
 		return nil, err
@@ -118,12 +159,17 @@ func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) 
 	res.HTTPStatus = resp.StatusCode
 	res.WWWAuthenticate = resp.Header.Get("WWW-Authenticate")
 	params := ParseWWWAuthenticate(res.WWWAuthenticate)
-	res.ResourceMetadata = params["resource_metadata"]
+	if rm := strings.TrimSpace(params["resource_metadata"]); rm != "" && ValidateEndpointURL(rm, requireHTTPS) == nil {
+		res.ResourceMetadata = rm
+	}
 	res.ChallengeScope = params["scope"]
 
 	// Step 2: Fetch Protected Resource Metadata (RFC 9728).
 	prmCandidates := protectedResourceCandidates(mcpEndpoint, res.ResourceMetadata)
 	for _, u := range prmCandidates {
+		if ValidateEndpointURL(u, requireHTTPS) != nil {
+			continue
+		}
 		var prm ProtectedResourceMetadata
 		if fetchJSON(ctx, httpClient, u, &prm) == nil && (prm.Resource != "" || len(prm.AuthorizationServers) > 0) {
 			res.ProtectedResource = &prm
@@ -137,14 +183,31 @@ func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) 
 	// Step 3: Fetch Authorization Server Metadata (RFC 8414, including path-insertion for issuers like mcp.swiggy.com/auth).
 	var issuerBase string
 	if res.ProtectedResource != nil && len(res.ProtectedResource.AuthorizationServers) > 0 {
-		issuerBase = res.ProtectedResource.AuthorizationServers[0]
-	} else if u, err := url.Parse(mcpEndpoint); err == nil {
-		issuerBase = u.Scheme + "://" + u.Host
+		for _, cand := range res.ProtectedResource.AuthorizationServers {
+			if ValidateEndpointURL(cand, requireHTTPS) == nil {
+				issuerBase = cand
+				break
+			}
+		}
+	}
+	if issuerBase == "" {
+		if u, err := url.Parse(mcpEndpoint); err == nil {
+			issuerBase = u.Scheme + "://" + u.Host
+		}
 	}
 
 	for _, u := range authServerCandidates(issuerBase) {
+		if ValidateEndpointURL(u, requireHTTPS) != nil {
+			continue
+		}
 		var asm AuthServerMetadata
 		if fetchJSON(ctx, httpClient, u, &asm) == nil && asm.AuthorizationEndpoint != "" && asm.TokenEndpoint != "" {
+			if ValidateEndpointURL(asm.AuthorizationEndpoint, requireHTTPS) != nil || ValidateEndpointURL(asm.TokenEndpoint, requireHTTPS) != nil {
+				continue
+			}
+			if asm.RegistrationEndpoint != "" && ValidateEndpointURL(asm.RegistrationEndpoint, requireHTTPS) != nil {
+				asm.RegistrationEndpoint = ""
+			}
 			res.AuthServer = &asm
 			res.SupportsDCR = strings.TrimSpace(asm.RegistrationEndpoint) != ""
 			for _, m := range asm.CodeChallengeMethodsSupported {
