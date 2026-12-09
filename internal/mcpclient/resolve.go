@@ -78,7 +78,7 @@ var defaultCapabilityRules = map[Capability]capabilityRule{
 		ExactNames:   []string{"get_cart", "view_cart", "fetch_cart", "cart_summary", "get_active_cart"},
 		MustAny:      []string{"cart", "basket"},
 		PreferTokens: []string{"get", "view", "fetch", "show", "read", "summary", "active"},
-		AvoidTokens:  []string{"add", "clear", "remove", "delete", "checkout", "place"},
+		AvoidTokens:  []string{"add", "update", "modify", "edit", "set", "apply", "clear", "remove", "delete", "checkout", "place"},
 	},
 	CapCartAdd: {
 		ExactNames:   []string{"add_to_cart", "cart_add", "add_item_to_cart", "update_cart_item"},
