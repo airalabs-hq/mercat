@@ -22,15 +22,19 @@ import (
 	"time"
 )
 
-// AuthRequiredError signals that a provider needs interactive `mercat connect <provider>`.
+// AuthRequiredError signals that a provider needs authentication (OAuth connect or adapter token).
 type AuthRequiredError struct {
 	ProviderID string
 	Endpoint   string
 	Reason     string
+	Hint       string
 }
 
 func (e *AuthRequiredError) Error() string {
-	return fmt.Sprintf("provider %s requires OAuth authentication (%s); run: mercat connect %s", e.ProviderID, e.Reason, e.ProviderID)
+	if strings.TrimSpace(e.Hint) != "" {
+		return fmt.Sprintf("provider %s requires authentication (%s); %s", e.ProviderID, e.Reason, strings.TrimSpace(e.Hint))
+	}
+	return fmt.Sprintf("provider %s requires OAuth authentication (%s); call mercat_status(connect=%q, force=true) or run: mercat connect %s", e.ProviderID, e.Reason, e.ProviderID, e.ProviderID)
 }
 
 // PKCEPair holds a generated RFC 7636 S256 verifier and challenge.
@@ -67,6 +71,9 @@ func RegisterDynamicClient(ctx context.Context, httpClient *http.Client, issuer,
 	}
 	if strings.TrimSpace(registrationEndpoint) == "" {
 		return ClientRegistration{}, errors.New("authorization server does not advertise registration_endpoint; pass --client-id")
+	}
+	if err := ValidateEndpointURL(registrationEndpoint, false); err != nil {
+		return ClientRegistration{}, err
 	}
 	payload := map[string]any{
 		"client_name":                "mercat",
@@ -191,6 +198,9 @@ func RefreshAccessToken(ctx context.Context, httpClient *http.Client, tokenEndpo
 }
 
 func postTokenForm(ctx context.Context, httpClient *http.Client, tokenEndpoint string, form url.Values) (TokenRecord, error) {
+	if err := ValidateEndpointURL(tokenEndpoint, false); err != nil {
+		return TokenRecord{}, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return TokenRecord{}, err
@@ -246,22 +256,42 @@ type ConnectOptions struct {
 	NoBrowser    bool
 	Timeout      time.Duration
 	OnPrompt     func(authURL string)
+	OnComplete   func(tok TokenRecord, err error)
 }
 
-// ConnectLoopback runs standard RFC 9728/8414/7591 + PKCE OAuth 2.1 loopback authentication and stores tokens in vault.
-func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client, opts ConnectOptions) (TokenRecord, *ProbeResult, error) {
+// AuthCompletion conveys the outcome of an async loopback OAuth login.
+type AuthCompletion struct {
+	Token TokenRecord
+	Err   error
+}
+
+// PendingAuth represents an active non-blocking loopback OAuth 2.1 PKCE session.
+type PendingAuth struct {
+	ProviderID  string
+	DisplayName string
+	AuthURL     string
+	RedirectURI string
+	Probe       *ProbeResult
+	ExpiresAt   time.Time
+	Done        <-chan AuthCompletion
+	Cancel      func()
+}
+
+// StartLoopbackAuth initiates an async RFC 9728/8414/7591 + PKCE OAuth 2.1 loopback session and returns immediately with the AuthURL.
+// Used both by blocking CLI `mercat connect <provider>` and non-blocking MCP-initiated OAuth inside `mercat serve`.
+func StartLoopbackAuth(ctx context.Context, vault *Vault, httpClient *http.Client, opts ConnectOptions) (*PendingAuth, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	if opts.Timeout <= 0 {
-		opts.Timeout = 3 * time.Minute
+		opts.Timeout = 5 * time.Minute
 	}
 	probe, err := Discover(ctx, httpClient, opts.Endpoint)
 	if err != nil {
-		return TokenRecord{}, probe, fmt.Errorf("oauth discovery failed: %w", err)
+		return nil, fmt.Errorf("oauth discovery failed: %w", err)
 	}
 	if probe.AuthServer == nil {
-		return TokenRecord{}, probe, fmt.Errorf("no OAuth authorization server metadata advertised at %s", opts.Endpoint)
+		return nil, fmt.Errorf("no OAuth authorization server metadata advertised at %s", opts.Endpoint)
 	}
 
 	issuer := probe.AuthServer.Issuer
@@ -280,11 +310,17 @@ func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client,
 	if ln == nil {
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			return TokenRecord{}, probe, fmt.Errorf("listen loopback callback: %w", err)
+			return nil, fmt.Errorf("listen loopback callback: %w", err)
 		}
 	}
-	defer func() { _ = ln.Close() }()
 	redirectURI := fmt.Sprintf("http://%s/callback", ln.Addr().String())
+
+	cleanupLn := true
+	defer func() {
+		if cleanupLn {
+			_ = ln.Close()
+		}
+	}()
 
 	if clientID == "" {
 		if existing, ok := vault.GetClient(issuer); ok && existing.ClientID != "" && (existing.RedirectURI == "" || existing.RedirectURI == redirectURI) {
@@ -294,7 +330,7 @@ func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client,
 		if clientID == "" {
 			reg, err := RegisterDynamicClient(ctx, httpClient, issuer, probe.AuthServer.RegistrationEndpoint, redirectURI)
 			if err != nil {
-				return TokenRecord{}, probe, err
+				return nil, err
 			}
 			_ = vault.SaveClient(reg)
 			clientID = reg.ClientID
@@ -304,11 +340,11 @@ func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client,
 
 	pkce, err := GeneratePKCE()
 	if err != nil {
-		return TokenRecord{}, probe, err
+		return nil, err
 	}
 	state, err := RandomState()
 	if err != nil {
-		return TokenRecord{}, probe, err
+		return nil, err
 	}
 
 	scopeStr := strings.Join(opts.Scopes, " ")
@@ -325,17 +361,21 @@ func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client,
 
 	authURL, err := BuildAuthorizeURL(probe.AuthServer.AuthorizationEndpoint, clientID, redirectURI, state, pkce.Challenge, scopeStr, resource)
 	if err != nil {
-		return TokenRecord{}, probe, err
+		return nil, err
+	}
+	requireHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(opts.Endpoint)), "https://")
+	if err := ValidateEndpointURL(authURL, requireHTTPS); err != nil {
+		return nil, err
 	}
 
 	type cbResult struct {
 		code string
 		err  error
 	}
-	ch := make(chan cbResult, 1)
+	cbCh := make(chan cbResult, 1)
 	deliver := func(res cbResult) {
 		select {
-		case ch <- res:
+		case cbCh <- res:
 		default:
 		}
 	}
@@ -369,12 +409,56 @@ func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client,
 		_, _ = io.WriteString(w, callbackHTML(opts.DisplayName, true, "You may close this tab and return to mercat."))
 		deliver(cbResult{code: code})
 	})
+
+	cleanupLn = false
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
-	defer func() {
-		sCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+
+	waitCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	doneCh := make(chan AuthCompletion, 1)
+	expiresAt := time.Now().UTC().Add(opts.Timeout)
+
+	go func() {
 		defer cancel()
-		_ = srv.Shutdown(sCtx)
+		defer func() {
+			sCtx, sc := context.WithTimeout(context.Background(), 2*time.Second)
+			defer sc()
+			_ = srv.Shutdown(sCtx)
+			_ = ln.Close()
+		}()
+
+		var completion AuthCompletion
+		select {
+		case <-waitCtx.Done():
+			completion.Err = fmt.Errorf("oauth login timed out waiting for loopback callback (%v)", waitCtx.Err())
+		case res := <-cbCh:
+			if res.err != nil {
+				completion.Err = res.err
+			} else {
+				exCtx, exCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				tok, exErr := ExchangeCode(exCtx, httpClient, probe.AuthServer.TokenEndpoint, clientID, clientSecret, res.code, redirectURI, pkce.Verifier, resource)
+				exCancel()
+				if exErr != nil {
+					completion.Err = exErr
+				} else {
+					tok.ProviderID = opts.ProviderID
+					tok.Issuer = issuer
+					tok.Resource = resource
+					tok.ClientID = clientID
+					tok.ClientSecret = clientSecret
+					if sErr := vault.SaveToken(tok); sErr != nil {
+						completion.Err = sErr
+					} else {
+						completion.Token = tok
+					}
+				}
+			}
+		}
+		if opts.OnComplete != nil {
+			opts.OnComplete(completion.Token, completion.Err)
+		}
+		doneCh <- completion
+		close(doneCh)
 	}()
 
 	if opts.OnPrompt != nil {
@@ -384,32 +468,32 @@ func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client,
 		_ = openBrowser(authURL)
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-	defer cancel()
-	select {
-	case <-waitCtx.Done():
-		return TokenRecord{}, probe, fmt.Errorf("oauth login timed out waiting for loopback callback (%v)", waitCtx.Err())
-	case res := <-ch:
-		if res.err != nil {
-			return TokenRecord{}, probe, res.err
-		}
-		tok, err := ExchangeCode(ctx, httpClient, probe.AuthServer.TokenEndpoint, clientID, clientSecret, res.code, redirectURI, pkce.Verifier, resource)
-		if err != nil {
-			return TokenRecord{}, probe, err
-		}
-		tok.ProviderID = opts.ProviderID
-		tok.Issuer = issuer
-		tok.Resource = resource
-		tok.ClientID = clientID
-		tok.ClientSecret = clientSecret
-		if err := vault.SaveToken(tok); err != nil {
-			return TokenRecord{}, probe, err
-		}
-		return tok, probe, nil
+	return &PendingAuth{
+		ProviderID:  opts.ProviderID,
+		DisplayName: opts.DisplayName,
+		AuthURL:     authURL,
+		RedirectURI: redirectURI,
+		Probe:       probe,
+		ExpiresAt:   expiresAt,
+		Done:        doneCh,
+		Cancel:      cancel,
+	}, nil
+}
+
+// ConnectLoopback runs standard RFC 9728/8414/7591 + PKCE OAuth 2.1 loopback authentication and stores tokens in vault.
+func ConnectLoopback(ctx context.Context, vault *Vault, httpClient *http.Client, opts ConnectOptions) (TokenRecord, *ProbeResult, error) {
+	pending, err := StartLoopbackAuth(ctx, vault, httpClient, opts)
+	if err != nil {
+		return TokenRecord{}, nil, err
 	}
+	res := <-pending.Done
+	return res.Token, pending.Probe, res.Err
 }
 
 func openBrowser(rawURL string) error {
+	if err := ValidateEndpointURL(rawURL, false); err != nil {
+		return err
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return exec.Command("open", rawURL).Start()
@@ -446,14 +530,17 @@ p{margin:0;font-size:14px;line-height:1.5;opacity:.8}
 		html.EscapeString(title), badge, html.EscapeString(title), name, html.EscapeString(msg))
 }
 
-// BearerTransport injects OAuth Bearer tokens from Vault and refreshes expired tokens on 401.
+// BearerTransport injects OAuth Bearer tokens from Vault (or in-memory StaticToken for pluggable adapters) and refreshes expired tokens on 401.
 type BearerTransport struct {
-	Base       http.RoundTripper
-	Vault      *Vault
-	ProviderID string
-	Endpoint   string
-	Issuer     string
-	HTTPClient *http.Client
+	Base         http.RoundTripper
+	Vault        *Vault
+	ProviderID   string
+	Endpoint     string
+	Issuer       string
+	OptionalAuth bool
+	StaticToken  string
+	AuthHint     string
+	HTTPClient   *http.Client
 
 	mu sync.Mutex
 }
@@ -463,16 +550,29 @@ func (t *BearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if t.Vault == nil {
-		return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: "no token vault"}
-	}
-	tok, ok := t.Vault.GetToken(t.ProviderID, t.Issuer)
-	if !ok {
-		return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: "not connected"}
-	}
-	if tok.IsExpired(time.Now().UTC(), 45*time.Second) && tok.RefreshToken != "" {
-		if refreshed, err := t.refreshOnce(req.Context(), tok); err == nil {
-			tok = refreshed
+	staticMode := t.OptionalAuth || strings.TrimSpace(t.StaticToken) != ""
+	var (
+		tok TokenRecord
+		ok  bool
+	)
+	if staticMode {
+		tok.AccessToken = strings.TrimSpace(t.StaticToken)
+		ok = tok.AccessToken != ""
+	} else {
+		if t.Vault != nil {
+			tok, ok = t.Vault.GetToken(t.ProviderID, t.Issuer)
+		}
+		if !ok {
+			reason := "not connected"
+			if t.Vault == nil {
+				reason = "no token vault"
+			}
+			return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: reason, Hint: t.AuthHint}
+		}
+		if tok.IsExpired(time.Now().UTC(), 45*time.Second) && tok.RefreshToken != "" {
+			if refreshed, err := t.refreshOnce(req.Context(), tok); err == nil {
+				tok = refreshed
+			}
 		}
 	}
 
@@ -492,7 +592,9 @@ func (t *BearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			r2.Body = io.NopCloser(bytes.NewReader(bodyCopy))
 			r2.ContentLength = int64(len(bodyCopy))
 		}
-		r2.Header.Set("Authorization", "Bearer "+accessToken)
+		if strings.TrimSpace(accessToken) != "" {
+			r2.Header.Set("Authorization", "Bearer "+accessToken)
+		}
 		return base.RoundTrip(r2)
 	}
 
@@ -502,14 +604,26 @@ func (t *BearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
-		if tok.RefreshToken == "" {
-			return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: "access token rejected (HTTP 401)"}
+		if staticMode || tok.RefreshToken == "" {
+			reason := "access token rejected (HTTP 401)"
+			if staticMode {
+				reason = "adapter rejected credentials (HTTP 401)"
+			}
+			return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: reason, Hint: t.AuthHint}
 		}
 		refreshed, rErr := t.refreshOnce(req.Context(), tok)
 		if rErr != nil {
-			return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: "token expired and refresh failed"}
+			return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: "token expired and refresh failed", Hint: t.AuthHint}
 		}
-		return send(refreshed.AccessToken)
+		resp2, err2 := send(refreshed.AccessToken)
+		if err2 != nil {
+			return nil, err2
+		}
+		if resp2.StatusCode == http.StatusUnauthorized {
+			_ = resp2.Body.Close()
+			return nil, &AuthRequiredError{ProviderID: t.ProviderID, Endpoint: t.Endpoint, Reason: "refreshed access token rejected (HTTP 401)", Hint: t.AuthHint}
+		}
+		return resp2, nil
 	}
 	return resp, nil
 }
@@ -528,15 +642,33 @@ func (t *BearerTransport) refreshOnce(ctx context.Context, current TokenRecord) 
 	if err != nil || probe.AuthServer == nil {
 		return TokenRecord{}, fmt.Errorf("discovery failed during refresh: %v", err)
 	}
-	fresh, err := RefreshAccessToken(ctx, hc, probe.AuthServer.TokenEndpoint, current.ClientID, current.ClientSecret, current.RefreshToken, current.Resource)
+	clientID := current.ClientID
+	clientSecret := current.ClientSecret
+	if clientID == "" {
+		if reg, ok := t.Vault.GetClient(current.Issuer); ok {
+			clientID = reg.ClientID
+			if clientSecret == "" {
+				clientSecret = reg.ClientSecret
+			}
+		} else if reg, ok := t.Vault.GetClient(probe.AuthServer.Issuer); ok {
+			clientID = reg.ClientID
+			if clientSecret == "" {
+				clientSecret = reg.ClientSecret
+			}
+		}
+	}
+	fresh, err := RefreshAccessToken(ctx, hc, probe.AuthServer.TokenEndpoint, clientID, clientSecret, current.RefreshToken, current.Resource)
 	if err != nil {
 		return TokenRecord{}, err
 	}
 	fresh.ProviderID = t.ProviderID
 	fresh.Issuer = current.Issuer
+	if fresh.Issuer == "" {
+		fresh.Issuer = probe.AuthServer.Issuer
+	}
 	fresh.Resource = current.Resource
-	fresh.ClientID = current.ClientID
-	fresh.ClientSecret = current.ClientSecret
+	fresh.ClientID = clientID
+	fresh.ClientSecret = clientSecret
 	if err := t.Vault.SaveToken(fresh); err != nil {
 		return TokenRecord{}, err
 	}
