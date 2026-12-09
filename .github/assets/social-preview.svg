@@ -33,7 +33,7 @@
 
   <text x="640" y="246" text-anchor="middle" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="68" font-weight="600" letter-spacing="-0.035em">mercat</text>
   <text x="640" y="304" text-anchor="middle" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="27" font-weight="400" letter-spacing="-0.015em">One MCP gateway for Indian food, groceries, shopping, and dine-in.</text>
-  <text x="640" y="356" text-anchor="middle" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="15.5">9 orthogonal tools  ·  89.5% fewer tokens  ·  Spend firewall  ·  OAuth 2.1 PKCE</text>
+  <text x="640" y="356" text-anchor="middle" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="15.5">9 orthogonal tools  ·  89.4% fewer tokens  ·  Spend firewall  ·  OAuth 2.1 PKCE</text>
 
   <rect x="50" y="438" width="1180" height="152" rx="18" fill="#0B0C0F" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
   <text x="640" y="476" text-anchor="middle" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="600" letter-spacing="0.10em">OFFICIAL STREAMABLE HTTP MCPS + PLUGGABLE SHOPPING &amp; GROCERY ADAPTERS</text>
