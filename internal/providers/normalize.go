@@ -10,8 +10,12 @@ import (
 )
 
 var (
-	etaDigitsRe    = regexp.MustCompile(`(\d+)`)
+	etaMinuteRe    = regexp.MustCompile(`(?i)\b(\d+)\s*(?:-\s*(\d+)\s*)?(?:mins?|minutes?)\b|\b(\d+)m\b`)
+	etaHourRe      = regexp.MustCompile(`(?i)\b(\d{1,2})\s*(?:hrs?|hours?)\b|\b(\d{1,2})h\b`)
 	priceExtractRe = regexp.MustCompile(`(?:₹|rs\.?|inr)?\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)`)
+	offerPctRe     = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*%`)
+	offerUpToRe    = regexp.MustCompile(`(?i)(?:up\s*to|upto|max(?:imum)?)\s*(?:₹|rs\.?|inr)?\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)`)
+	offerFlatRe    = regexp.MustCompile(`(?i)(?:flat|save|extra)\s*(?:₹|rs\.?|inr)?\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)|get\s*(?:₹|rs\.?|inr)\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)|(?:₹|rs\.?|inr)\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)\s*(?:off|cashback|discount)\b|([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)\s*(?:₹|rs\.?|inr)?\s*off\b`)
 )
 
 // DecodePayload parses upstream text/structured output into generic JSON values.
@@ -196,6 +200,7 @@ func NormalizeCartPayload(providerID string, raw any) CartSummary {
 	cs.CartID = pickString(root, "cart_id", "id", "basket_id")
 	cs.RestaurantID = pickString(root, "restaurant_id", "res_id", "store_id", "vendor_id")
 	cs.RestaurantName = pickString(root, "restaurant_name", "store_name", "vendor_name", "merchant_name")
+	cs.AddressID = pickString(root, "address_id", "delivery_address_id", "addr_id")
 	cs.AddressTag = pickString(root, "address_tag", "address_label")
 	cs.AddressText = pickString(root, "address_text", "delivery_address", "address")
 	cs.CouponApplied = pickString(root, "coupon_applied", "coupon", "coupon_code", "promo_code")
@@ -209,6 +214,9 @@ func NormalizeCartPayload(providerID string, raw any) CartSummary {
 	cs.ETAMins, _ = pickETA(root)
 
 	if addrObj, ok := root["address"].(map[string]any); ok {
+		if cs.AddressID == "" {
+			cs.AddressID = pickString(addrObj, "id", "address_id", "addr_id")
+		}
 		if cs.AddressTag == "" {
 			cs.AddressTag = pickString(addrObj, "tag", "label", "type")
 		}
@@ -632,44 +640,67 @@ func pickETA(m map[string]any) (int, string) {
 	}
 	txt := pickString(m, "eta_text", "eta", "delivery_time", "delivery_date", "estimated_delivery", "sla", "slaString")
 	if txt != "" {
-		low := strings.ToLower(txt)
-		if strings.Contains(low, "min") || strings.Contains(low, "m") && !strings.Contains(low, "tomorrow") && !strings.Contains(low, "day") {
-			if match := etaDigitsRe.FindString(txt); match != "" {
-				if v, err := strconv.Atoi(match); err == nil {
-					return v, txt
-				}
+		totalMins := 0
+		if hm := etaHourRe.FindStringSubmatch(txt); len(hm) >= 3 {
+			hStr := hm[1]
+			if hStr == "" {
+				hStr = hm[2]
 			}
+			if h, err := strconv.Atoi(hStr); err == nil && h > 0 {
+				totalMins += h * 60
+			}
+		}
+		if match := etaMinuteRe.FindStringSubmatch(txt); len(match) >= 4 {
+			numStr := match[1]
+			if numStr == "" {
+				numStr = match[3]
+			}
+			if v, err := strconv.Atoi(numStr); err == nil && v > 0 {
+				totalMins += v
+			}
+		}
+		if totalMins > 0 {
+			return totalMins, txt
 		}
 		return 0, txt
 	}
 	return 0, ""
 }
 
+func parseCommaFloat(s string) float64 {
+	v, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(s), ",", ""), 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
 func estimateOfferDiscount(offer string, basePrice float64) float64 {
 	low := strings.ToLower(offer)
-	// Handle "₹40 off" / "flat 50 off" / "rs 50" / "20% off up to ₹100".
-	if idx := strings.Index(low, "%"); idx > 0 {
-		sub := strings.TrimSpace(low[:idx])
-		if m := etaDigitsRe.FindAllString(sub, -1); len(m) > 0 {
-			pct, _ := strconv.ParseFloat(m[len(m)-1], 64)
+	// Handle percentage offers: "20% off up to ₹1,500" / "10% instant discount upto Rs. 1,000".
+	if m := offerPctRe.FindStringSubmatch(low); len(m) >= 2 {
+		pct := parseCommaFloat(m[1])
+		if pct > 0 && pct <= 100 {
 			disc := basePrice * (pct / 100.0)
-			if capIdx := strings.Index(low, "up to"); capIdx >= 0 {
-				if cm := etaDigitsRe.FindString(low[capIdx:]); cm != "" {
-					capVal, _ := strconv.ParseFloat(cm, 64)
-					if capVal > 0 && disc > capVal {
-						disc = capVal
-					}
+			if cm := offerUpToRe.FindStringSubmatch(low); len(cm) >= 2 {
+				if capVal := parseCommaFloat(cm[1]); capVal > 0 && disc > capVal {
+					disc = capVal
 				}
 			}
 			return round2(disc)
 		}
 	}
-	if strings.Contains(low, "off") || strings.Contains(low, "save") || strings.Contains(low, "flat") {
-		if m := etaDigitsRe.FindString(low); m != "" {
-			val, _ := strconv.ParseFloat(m, 64)
-			if val > 0 && val <= basePrice {
-				return round2(val)
+	// Handle flat offers anchored near flat/save/extra/get+currency/off so min-order thresholds and "Buy 1 Get 1 Free" are not misread.
+	if m := offerFlatRe.FindStringSubmatch(low); len(m) >= 5 {
+		numStr := ""
+		for _, g := range m[1:5] {
+			if g != "" {
+				numStr = g
+				break
 			}
+		}
+		if val := parseCommaFloat(numStr); val > 0 && val <= basePrice {
+			return round2(val)
 		}
 	}
 	return 0
