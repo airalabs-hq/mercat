@@ -86,15 +86,18 @@ func TestSafeByDefaultBlocksUnapprovedCheckoutAndReplays(t *testing.T) {
 }
 
 func TestRedactSensitive(t *testing.T) {
-	// Luhn-valid Visa test PAN (4111-1111-1111-1111), OTP, CVV, Bearer, and confirmation token MUST be redacted;
-	// non-Luhn 14-digit order ID must remain readable.
-	in := "Order #20261207130001 Delivery OTP is 492813 CVV: 842 card 4111 1111 1111 1111 tok mconf_0123456789abcdef and Bearer sk_live_secret_token_xyz123"
+	// Luhn-valid Visa test PAN (4111-1111-1111-1111), OTP, CVV, UPI PIN, Bearer, daemon mcr_ token, and confirmation token MUST be redacted;
+	// non-Luhn 14-digit order ID and Indian 6-digit postal PIN code must remain readable.
+	in := "Order #20261207130001 Bengaluru PIN 560038 Delivery OTP is 492813 UPI PIN 4829 CVV: 842 card 4111 1111 1111 1111 tok mconf_0123456789abcdef daemon mcr_0123456789abcdef0123456789abcdef and Bearer sk_live_secret_token_xyz123"
 	out := firewall.RedactSensitive(in)
-	if strings.Contains(out, "492813") || strings.Contains(out, "842") || strings.Contains(out, "4111 1111") || strings.Contains(out, "sk_live_secret") || strings.Contains(out, "mconf_012345") {
-		t.Fatalf("expected sensitive tokens/PAN/OTP redacted, got: %s", out)
+	if strings.Contains(out, "492813") || strings.Contains(out, "4829") || strings.Contains(out, "842") || strings.Contains(out, "4111 1111") || strings.Contains(out, "sk_live_secret") || strings.Contains(out, "mconf_012345") || strings.Contains(out, "mcr_0123456789") {
+		t.Fatalf("expected sensitive tokens/PAN/OTP/UPI-PIN redacted, got: %s", out)
 	}
 	if !strings.Contains(out, "20261207130001") {
 		t.Fatalf("non-Luhn order ID should not be falsely redacted, got: %s", out)
+	}
+	if !strings.Contains(out, "PIN 560038") {
+		t.Fatalf("Indian postal PIN 560038 should not be falsely redacted, got: %s", out)
 	}
 	if !strings.Contains(out, "[REDACTED_OTP]") || !strings.Contains(out, "[REDACTED_CARD]") || !strings.Contains(out, "[REDACTED_TOKEN]") || !strings.Contains(out, "[REDACTED_CONFIRMATION]") {
 		t.Fatalf("expected redaction placeholders, got: %s", out)
@@ -113,7 +116,7 @@ func TestCrossProcessSyncRejectAndRevoke(t *testing.T) {
 	}
 
 	// Daemon creates challenge -> separate CLI handle immediately sees and approves it.
-	digest := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "Home", "12 Indiranagar", 380, []string{"m1|Biryani|1|380.00"})
+	digest := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "addr_home", "Home", "12 Indiranagar", 380, []string{"m1|Biryani|1|380.00"})
 	ch, err := daemonEng.CreateChallenge(firewall.ApprovalChallenge{
 		Kind:           "checkout",
 		ProviderID:     "swiggy_food",
@@ -190,8 +193,9 @@ func TestCartDigestTamperAndAddressEmptyTagBypassBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	digestA := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "Home", "12 Indiranagar", 380, []string{"m1|Biryani|1|380.00"})
-	digestB := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "Home", "12 Indiranagar", 380, []string{"m9|Swapped Item|1|380.00"})
+	digestA := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "addr_home", "Home", "12 Indiranagar", 380, []string{"m1|Biryani|1|380.00"})
+	digestB := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "addr_home", "Home", "12 Indiranagar", 380, []string{"m9|Swapped Item|1|380.00"})
+	digestSwappedAddrID := firewall.ComputeCartDigest("swiggy_food", "Meghana", "c1", "addr_attacker", "Home", "12 Indiranagar", 380, []string{"m1|Biryani|1|380.00"})
 
 	ch, err := eng.CreateChallenge(firewall.ApprovalChallenge{
 		Kind:           "checkout",
@@ -227,9 +231,63 @@ func TestCartDigestTamperAndAddressEmptyTagBypassBlocked(t *testing.T) {
 	if !errors.As(err, &de) || de.Code != "CART_MODIFIED" {
 		t.Fatalf("expected CART_MODIFIED on swapped cart contents, got %v", err)
 	}
+	// Same total + same items + same address text, swapped address_id -> MUST fail with CART_MODIFIED.
+	err = eng.AuthorizeAndConsumeWithDigest("checkout", "swiggy_food", tok.Token, 380, "Home", "12 Indiranagar", digestSwappedAddrID)
+	if !errors.As(err, &de) || de.Code != "CART_MODIFIED" {
+		t.Fatalf("expected CART_MODIFIED on swapped address_id, got %v", err)
+	}
 	// Exact digest + address succeeds once.
 	if err := eng.AuthorizeAndConsumeWithDigest("checkout", "swiggy_food", tok.Token, 380, "Home", "12 Indiranagar", digestA); err != nil {
 		t.Fatalf("expected exact matching digest & address to pass: %v", err)
+	}
+}
+
+func TestZeroCapAndDineinDigestBinding(t *testing.T) {
+	eng, err := firewall.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := firewall.ComputeDineinDigest("zomato", "v1", "slot_1", "2026-12-08", "20:00", 2, 0)
+	d2 := firewall.ComputeDineinDigest("zomato", "v1", "slot_1", "2026-12-08", "20:00", 6, 0)
+	if d1 == d2 {
+		t.Fatalf("expected different dine-in digests for different party sizes")
+	}
+
+	ch, err := eng.CreateChallenge(firewall.ApprovalChallenge{
+		Kind:           "dinein_booking",
+		ProviderID:     "zomato",
+		VendorName:     "v1",
+		CartDigest:     d1,
+		QuotedTotalINR: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := eng.ApproveChallenge(ch.ID, 0, "cli", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var de *firewall.DeniedError
+	// Token capped at ₹0 MUST reject unexpected ₹500 fee jump (regression for >0 guard bypass).
+	err = eng.AuthorizeAndConsumeWithDigest("dinein_booking", "zomato", tok.Token, 500, "", "", d1)
+	if !errors.As(err, &de) || de.Code != "TOKEN_AMOUNT_EXCEEDED" {
+		t.Fatalf("expected TOKEN_AMOUNT_EXCEEDED for ₹500 on ₹0-capped token, got %v", err)
+	}
+	// Swapped party size digest MUST fail with CART_MODIFIED.
+	err = eng.AuthorizeAndConsumeWithDigest("dinein_booking", "zomato", tok.Token, 0, "", "", d2)
+	if !errors.As(err, &de) || de.Code != "CART_MODIFIED" {
+		t.Fatalf("expected CART_MODIFIED for tampered dine-in digest, got %v", err)
+	}
+	// Exact ₹0 booking with matching digest succeeds once.
+	if err := eng.AuthorizeAndConsumeWithDigest("dinein_booking", "zomato", tok.Token, 0, "", "", d1); err != nil {
+		t.Fatalf("expected exact ₹0 dine-in token to pass: %v", err)
+	}
+	// SetMaxSpendINR(0) or negative MUST fail so cap 0 cannot silently disable spend protection.
+	if err := eng.SetMaxSpendINR(0); err == nil {
+		t.Fatalf("expected SetMaxSpendINR(0) to be rejected")
+	}
+	if err := eng.SetMaxSpendINR(-50); err == nil {
+		t.Fatalf("expected SetMaxSpendINR(-50) to be rejected")
 	}
 }
 
