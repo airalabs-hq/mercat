@@ -27,6 +27,7 @@ import (
 	"github.com/airalabs-hq/mercat/internal/providers"
 	"github.com/airalabs-hq/mercat/internal/server"
 	"github.com/airalabs-hq/mercat/internal/setup"
+	"github.com/airalabs-hq/mercat/internal/version"
 )
 
 func main() {
@@ -61,7 +62,7 @@ func main() {
 	case "stop":
 		err = cmdStop(args)
 	case "version", "-v", "--version":
-		fmt.Printf("mercat %s\n", server.Version)
+		fmt.Printf("mercat %s\n", version.Version)
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -91,7 +92,63 @@ Usage:
   mercat serve [flags]             Run the local MCP + ACP daemon in foreground
   mercat stop                      Stop the background daemon
   mercat version                   Print version
-`, server.Version)
+`, version.Version)
+}
+
+// reorderFlags allows flags to appear after positional arguments (e.g. `mercat compare "milk" --vertical grocery`).
+func reorderFlags(fs *flag.FlagSet, args []string) []string {
+	knownFlags := make(map[string]bool)
+	boolFlags := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		knownFlags[f.Name] = true
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+	var flags, pos []string
+	sawDashDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			sawDashDash = true
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			trimmed := strings.TrimLeft(a, "-")
+			if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+				flags = append(flags, a)
+				continue
+			}
+			if boolFlags[trimmed] {
+				flags = append(flags, a)
+				continue
+			}
+			if knownFlags[trimmed] {
+				flags = append(flags, a)
+				if i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+				continue
+			}
+			flags = append(flags, a)
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if sawDashDash {
+		return append(append(flags, "--"), pos...)
+	}
+	return append(flags, pos...)
+}
+
+func parseFlags(fs *flag.FlagSet, args []string) (bool, error) {
+	err := fs.Parse(reorderFlags(fs, args))
+	if errors.Is(err, flag.ErrHelp) {
+		return true, nil
+	}
+	return false, err
 }
 
 func openRuntime(dataDir string) (*oauth.Vault, *mcpclient.SchemaCache, *firewall.Engine, *providers.Manager, error) {
@@ -112,11 +169,13 @@ func openRuntime(dataDir string) (*oauth.Vault, *mcpclient.SchemaCache, *firewal
 }
 
 func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory (default ~/.mercat)")
 	profile := fs.String("profile", "", "Account profile name")
 	addr := fs.String("addr", "", "Loopback bind address (default 127.0.0.1:18743)")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
@@ -129,6 +188,9 @@ func cmdServe(args []string) error {
 	if !cfg.ExplicitAddr {
 		if picked, err := setup.PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
 			cfg.BindAddr = picked
+			if picked != setup.DefaultBindAddr {
+				_ = setup.SaveBindAddr(cfg.DataDir, picked)
+			}
 		}
 	}
 	ln, err := net.Listen("tcp", cfg.BindAddr)
@@ -148,6 +210,7 @@ func cmdServe(args []string) error {
 	}
 
 	svc := server.New(mgr, fw, tokens, cfg.DataDir)
+	defer svc.Close()
 	srv := &http.Server{
 		Handler:           svc.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -156,13 +219,15 @@ func cmdServe(args []string) error {
 	}
 
 	myPID := os.Getpid()
-	_ = setup.WriteDaemonMeta(cfg.DataDir, setup.DaemonMeta{PID: myPID, BindAddr: cfg.BindAddr, Version: server.Version})
+	_ = setup.WriteDaemonMeta(cfg.DataDir, setup.DaemonMeta{PID: myPID, BindAddr: cfg.BindAddr, Version: version.Version})
 	defer setup.RemoveDaemonMetaIfSelf(cfg.DataDir, myPID)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	svc.SetShutdownFunc(stop)
 	go func() {
 		<-ctx.Done()
+		svc.Close()
 		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sCtx)
@@ -178,15 +243,7 @@ func cmdServe(args []string) error {
 }
 
 func cmdConnect(args []string) error {
-	// Support optional positional provider: `mercat connect swiggy` / `mercat connect zomato --no-browser`
-	providerArg := ""
-	parseArgs := args
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		providerArg = strings.TrimSpace(args[0])
-		parseArgs = args[1:]
-	}
-
-	fs := flag.NewFlagSet("connect", flag.ExitOnError)
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	agentFlag := fs.String("agent", "auto", "Target AI agent: auto, all, "+strings.Join(setup.SupportedTargets, ", "))
 	mode := fs.String("mode", "full", "MCP scope: full (9 tools, checkout firewall-gated) or read_only (5 read/compare tools)")
 	dir := fs.String("dir", "", "Data directory (default ~/.mercat)")
@@ -194,12 +251,17 @@ func cmdConnect(args []string) error {
 	addr := fs.String("addr", "", "Loopback bind address")
 	noWrite := fs.Bool("no-write", false, "Print agent config snippets without editing files")
 	noBrowser := fs.Bool("no-browser", false, "Print OAuth URL without launching browser")
+	force := fs.Bool("force", false, "Force fresh OAuth re-authentication even if a token exists")
+	reauth := fs.Bool("reauth", false, "Alias for --force")
 	clientID := fs.String("client-id", "", "Optional pre-registered OAuth client_id")
 	manualToken := fs.String("token", "", "Optional pre-issued OAuth bearer token for headless setup")
 	asJSON := fs.Bool("json", false, "Emit strict JSON output")
-	_ = fs.Parse(parseArgs)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
-	if providerArg == "" && fs.NArg() > 0 {
+	providerArg := ""
+	if fs.NArg() > 0 {
 		providerArg = strings.TrimSpace(fs.Arg(0))
 	}
 
@@ -213,7 +275,7 @@ func cmdConnect(args []string) error {
 	}
 
 	if providerArg != "" {
-		return connectProviders(cfg.DataDir, providerArg, *clientID, *manualToken, *noBrowser, *asJSON)
+		return connectProviders(cfg.DataDir, providerArg, *clientID, *manualToken, *noBrowser, *force || *reauth, *asJSON)
 	}
 
 	if *mode != "full" && *mode != "read_only" {
@@ -285,7 +347,7 @@ func cmdConnect(args []string) error {
 		return enc.Encode(summary)
 	}
 
-	fmt.Printf("mercat %s\n", server.Version)
+	fmt.Printf("mercat %s\n", version.Version)
 	fmt.Printf("MCP URL:    %s (%d tools verified, mode=%s, firewall=%s)\n", cfg.MCPURL(), len(verifiedTools), *mode, health.CheckoutMode)
 	fmt.Println("\nConfigured agents:")
 	for _, r := range results {
@@ -305,7 +367,7 @@ func cmdConnect(args []string) error {
 	return nil
 }
 
-func connectProviders(dataDir, selector, clientID, manualToken string, noBrowser, asJSON bool) error {
+func connectProviders(dataDir, selector, clientID, manualToken string, noBrowser, force, asJSON bool) error {
 	vault, cache, _, mgr, err := openRuntime(dataDir)
 	if err != nil {
 		return err
@@ -327,6 +389,11 @@ func connectProviders(dataDir, selector, clientID, manualToken string, noBrowser
 		return fmt.Errorf("unknown provider %q (use swiggy, swiggy_food, swiggy_instamart, swiggy_dineout, swiggy_scenes, zomato, zepto, or all)", selector)
 	}
 
+	progressOut := os.Stdout
+	if asJSON {
+		progressOut = os.Stderr
+	}
+
 	ctx := context.Background()
 	type connectOut struct {
 		ProviderID      string `json:"provider_id"`
@@ -337,45 +404,77 @@ func connectProviders(dataDir, selector, clientID, manualToken string, noBrowser
 	}
 	var out []connectOut
 	authedIssuers := map[string]bool{}
+	retriedProviders := map[string]bool{}
+
+	runLoopback := func(sp providers.ProviderSpec) error {
+		fmt.Fprintf(progressOut, "Connecting %s (%s)...\n", sp.DisplayName, sp.Endpoint)
+		_, _, lErr := oauth.ConnectLoopback(ctx, vault, nil, oauth.ConnectOptions{
+			ProviderID:  sp.ID,
+			DisplayName: sp.DisplayName,
+			Endpoint:    sp.Endpoint,
+			ClientID:    clientID,
+			NoBrowser:   noBrowser,
+			OnPrompt: func(authURL string) {
+				fmt.Fprintf(progressOut, "Authorize %s in your browser:\n  %s\n", sp.DisplayName, authURL)
+			},
+		})
+		if lErr == nil {
+			authedIssuers[sp.AuthIssuer] = true
+		}
+		return lErr
+	}
 
 	for _, sp := range specs {
 		if manualToken != "" {
-			_ = vault.SaveToken(oauth.TokenRecord{
+			if err := vault.SaveToken(oauth.TokenRecord{
 				ProviderID:  sp.ID,
 				Issuer:      sp.AuthIssuer,
 				AccessToken: strings.TrimSpace(manualToken),
-			})
+			}); err != nil {
+				return err
+			}
 		} else if !authedIssuers[sp.AuthIssuer] {
-			if _, ok := vault.GetToken(sp.ID, sp.AuthIssuer); !ok {
-				fmt.Printf("Connecting %s (%s)...\n", sp.DisplayName, sp.Endpoint)
-				_, _, err := oauth.ConnectLoopback(ctx, vault, nil, oauth.ConnectOptions{
-					ProviderID:  sp.ID,
-					DisplayName: sp.DisplayName,
-					Endpoint:    sp.Endpoint,
-					ClientID:    clientID,
-					NoBrowser:   noBrowser,
-					OnPrompt: func(authURL string) {
-						fmt.Printf("Authorize %s in your browser:\n  %s\n", sp.DisplayName, authURL)
-					},
-				})
-				if err != nil {
+			needAuth := force
+			if !needAuth {
+				tok, ok := vault.GetToken(sp.ID, sp.AuthIssuer)
+				if !ok || strings.TrimSpace(tok.AccessToken) == "" || (tok.IsExpired(time.Now().UTC(), 30*time.Second) && tok.RefreshToken == "") {
+					needAuth = true
+				}
+			}
+			if needAuth {
+				if err := runLoopback(sp); err != nil {
 					return err
 				}
 			}
-			authedIssuers[sp.AuthIssuer] = true
 		}
 
 		p, _ := mgr.Get(sp.ID)
 		tools, dErr := p.Tools(ctx, true)
+		var authErr *oauth.AuthRequiredError
+		if dErr != nil && errors.As(dErr, &authErr) && manualToken == "" && !retriedProviders[sp.ID] {
+			retriedProviders[sp.ID] = true
+			fmt.Fprintf(progressOut, "Stored token for %s was rejected by upstream; re-authenticating...\n", sp.DisplayName)
+			if err := runLoopback(sp); err != nil {
+				return err
+			}
+			tools, dErr = p.Tools(ctx, true)
+		}
+		connected := true
 		note := "OAuth connected & tools cached"
 		if dErr != nil {
+			if errors.As(dErr, &authErr) {
+				connected = false
+			}
 			note = "OAuth connected; tools/list pending (" + dErr.Error() + ")"
+			if !connected {
+				note = dErr.Error()
+			}
 		}
 		_ = cache
 		out = append(out, connectOut{
 			ProviderID:      sp.ID,
 			DisplayName:     sp.DisplayName,
-			Connected:       true,
+			Connected:       connected,
 			DiscoveredTools: len(tools),
 			Note:            note,
 		})
@@ -387,16 +486,22 @@ func connectProviders(dataDir, selector, clientID, manualToken string, noBrowser
 		return enc.Encode(out)
 	}
 	for _, r := range out {
-		fmt.Printf("Connected %-16s (%d tools cached) | %s\n", r.ProviderID, r.DiscoveredTools, r.Note)
+		statusWord := "Connected"
+		if !r.Connected {
+			statusWord = "AuthRequired"
+		}
+		fmt.Printf("%-12s %-16s (%d tools cached) | %s\n", statusWord, r.ProviderID, r.DiscoveredTools, r.Note)
 	}
 	return nil
 }
 
 func cmdDisconnect(args []string) error {
-	fs := flag.NewFlagSet("disconnect", flag.ExitOnError)
+	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 	if fs.NArg() < 1 {
 		return errors.New("usage: mercat disconnect <provider>")
 	}
@@ -409,20 +514,51 @@ func cmdDisconnect(args []string) error {
 		return err
 	}
 	raw := strings.TrimSpace(fs.Arg(0))
+	normRaw := strings.ToLower(raw)
 	id := providers.NormalizeProviderID(raw)
-	if err := vault.DeleteToken(id, strings.EqualFold(raw, "swiggy")); err != nil {
+
+	var issuer, prefix string
+	includeIssuer := false
+	if normRaw == "swiggy" {
+		id = "swiggy_food"
+		issuer = "https://mcp.swiggy.com/auth"
+		prefix = "swiggy_"
+		includeIssuer = true
+	} else {
+		for _, sp := range providers.OfficialSpecs() {
+			if sp.ID == id {
+				issuer = sp.AuthIssuer
+				if !strings.HasPrefix(sp.ID, "swiggy_") {
+					includeIssuer = true
+				}
+				break
+			}
+		}
+	}
+	if err := vault.DeleteProviderTokens(id, issuer, prefix, includeIssuer); err != nil {
 		return err
 	}
-	fmt.Printf("Disconnected %s from %s/vault.json.enc\n", id, dataDir)
+	label := id
+	if normRaw == "swiggy" {
+		label = "swiggy (all verticals)"
+	}
+	fmt.Printf("Disconnected %s from %s/vault.json.enc\n", label, dataDir)
+	if strings.HasPrefix(id, "swiggy_") && normRaw != "swiggy" {
+		if _, ok := vault.GetToken(id, issuer); ok {
+			fmt.Println("Note: a shared Swiggy OAuth token is still stored under another vertical; run `mercat disconnect swiggy` to remove all Swiggy tokens.")
+		}
+	}
 	return nil
 }
 
 func cmdProbe(args []string) error {
-	fs := flag.NewFlagSet("probe", flag.ExitOnError)
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	asJSON := fs.Bool("json", false, "Emit strict JSON")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
@@ -480,12 +616,14 @@ func cmdProbe(args []string) error {
 }
 
 func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	addr := fs.String("addr", "", "Daemon address")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
@@ -525,7 +663,7 @@ func cmdStatus(args []string) error {
 }
 
 func cmdCompare(args []string) error {
-	fs := flag.NewFlagSet("compare", flag.ExitOnError)
+	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	vertical := fs.String("vertical", "food", "Vertical: food, grocery, shopping, dinein, experiences")
@@ -533,7 +671,9 @@ func cmdCompare(args []string) error {
 	sortBy := fs.String("sort", "landed_cost", "Sort by: landed_cost, eta, rating, unit_price")
 	vegOnly := fs.Bool("veg", false, "Vegetarian only")
 	limit := fs.Int("limit", 8, "Max groups")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
@@ -563,20 +703,23 @@ func cmdCompare(args []string) error {
 }
 
 func cmdFirewall(args []string) error {
-	action := "status"
-	parseArgs := args
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		action = strings.ToLower(strings.TrimSpace(args[0]))
-		parseArgs = args[1:]
-	}
-	fs := flag.NewFlagSet("firewall", flag.ExitOnError)
+	fs := flag.NewFlagSet("firewall", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	maxAmt := fs.Float64("max", 0, "Max INR spend override for approval token")
 	provFlag := fs.String("provider", "", "Provider ID for manual token minting")
 	addrBind := fs.String("address", "", "Optional delivery address rule to bind to manual token")
 	ttl := fs.Duration("ttl", 180*time.Second, "Approval token TTL")
-	_ = fs.Parse(parseArgs)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
+
+	action := "status"
+	rest := fs.Args()
+	if len(rest) > 0 {
+		action = strings.ToLower(strings.TrimSpace(rest[0]))
+		rest = rest[1:]
+	}
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
@@ -587,7 +730,6 @@ func cmdFirewall(args []string) error {
 		return err
 	}
 
-	rest := fs.Args()
 	switch action {
 	case "status", "list":
 		fmt.Println(compact.FormatFirewall(fw.Policy(), fw.ListPendingChallenges(), fw.ActiveTokenCount()))
@@ -699,9 +841,11 @@ func cmdFirewall(args []string) error {
 }
 
 func cmdBenchmark(args []string) error {
-	fs := flag.NewFlagSet("benchmark", flag.ExitOnError)
+	fs := flag.NewFlagSet("benchmark", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "Emit strict JSON output")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	dir, err := os.MkdirTemp("", "mercat-bench-*")
 	if err != nil {
@@ -744,7 +888,7 @@ func cmdBenchmark(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(rep)
 	}
-	fmt.Printf("mercat %s Token Compression Benchmark\n\n", server.Version)
+	fmt.Printf("mercat %s Token Compression Benchmark (live mercat wire vs modeled 6-MCP upstream fixtures)\n\n", version.Version)
 	for _, r := range rep.Rows {
 		fmt.Printf("%-32s | raw: %5d tok (%6d B) -> mercat: %4d tok (%5d B) | saved: %5.1f%%\n",
 			r.Operation, r.RawTokens, r.RawBytes, r.CompactTokens, r.CompactBytes, r.SavingsPct)
@@ -770,9 +914,11 @@ func readAllLimit(r interface{ Read([]byte) (int, error) }, max int) ([]byte, er
 }
 
 func cmdProfiles(args []string) error {
-	fs := flag.NewFlagSet("profiles", flag.ExitOnError)
+	fs := flag.NewFlagSet("profiles", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "Emit strict JSON output")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	profs, err := setup.ListProfiles(context.Background(), "")
 	if err != nil {
@@ -795,13 +941,15 @@ func cmdProfiles(args []string) error {
 }
 
 func cmdStdio(args []string) error {
-	fs := flag.NewFlagSet("stdio", flag.ExitOnError)
+	fs := flag.NewFlagSet("stdio", flag.ContinueOnError)
 	endpoint := fs.String("endpoint", "", "Optional explicit daemon MCP URL")
 	token := fs.String("token", "", "Bearer token (or MERCAT_TOKEN env)")
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	addr := fs.String("addr", "", "Loopback bind address")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 
 	tok := strings.TrimSpace(*token)
 	if tok == "" {
@@ -855,10 +1003,12 @@ func cmdStdio(args []string) error {
 }
 
 func cmdStop(args []string) error {
-	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
-	_ = fs.Parse(args)
+	if help, err := parseFlags(fs, args); help || err != nil {
+		return err
+	}
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
 		return err
@@ -867,30 +1017,11 @@ func cmdStop(args []string) error {
 	if err != nil {
 		return err
 	}
-	m, err := setup.ReadDaemonMeta(cfg.DataDir)
-	if err != nil {
-		return fmt.Errorf("no running daemon metadata at %s", cfg.MetaPath())
-	}
-	proc, err := os.FindProcess(m.PID)
+	msg, err := setup.StopDaemon(context.Background(), cfg.DataDir, cfg.BindAddr)
 	if err != nil {
 		return err
 	}
-	if err := proc.Signal(syscall.SIGTERM); err != nil {
-		if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
-			setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
-			fmt.Printf("Cleaned up stale daemon metadata (pid %d was not running)\n", m.PID)
-			return nil
-		}
-		return fmt.Errorf("signal pid %d: %w", m.PID, err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, hErr := setup.CheckHealth(context.Background(), cfg.BaseURL()); hErr != nil {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	fmt.Printf("Stopped mercat daemon (pid %d)\n", m.PID)
+	fmt.Println(msg)
 	return nil
 }
 
