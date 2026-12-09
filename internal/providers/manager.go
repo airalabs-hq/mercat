@@ -42,6 +42,9 @@ func NewEmptyManager() *Manager {
 	return &Manager{providers: make(map[string]Provider)}
 }
 
+// Vault returns the OAuth vault backing this provider manager (may be nil for mock managers).
+func (m *Manager) Vault() *oauth.Vault { return m.vault }
+
 // Register adds or replaces a provider in the registry.
 func (m *Manager) Register(p Provider) {
 	meta := p.Meta(context.Background())
