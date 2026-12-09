@@ -17,16 +17,30 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
+print_path_hint() {
+  case ":${PATH}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *) echo "Note: add $INSTALL_DIR to your PATH (or invoke $INSTALL_DIR/$BIN_NAME directly)." ;;
+  esac
+}
+
 # 1. If executed inside a local checkout, build directly from source.
 if [ -f "./go.mod" ] && [ -f "./cmd/mercat/main.go" ] && command -v go >/dev/null 2>&1; then
   echo "Building $BIN_NAME from local checkout (CGO_ENABLED=0)..."
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/mercat
+  VER="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+  VER="${VER#v}"
+  LDFLAGS="-s -w"
+  if [ -n "$VER" ]; then
+    LDFLAGS="$LDFLAGS -X github.com/airalabs-hq/mercat/internal/version.Version=$VER"
+  fi
+  CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/mercat
   chmod +x "$INSTALL_DIR/$BIN_NAME"
   echo "Installed: $INSTALL_DIR/$BIN_NAME"
+  print_path_hint
   exit 0
 fi
 
-# 2. Download the latest prebuilt GitHub Release binary with SHA-256 verification.
+# 2. Download the latest prebuilt GitHub Release binary with mandatory SHA-256 verification.
 ASSET="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 RELEASE_URL="${BASE_URL}/${ASSET}"
@@ -41,26 +55,36 @@ verify_sha256() {
     actual="$(sha256sum "$file" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual="$(openssl dgst -sha256 "$file" | awk '{print $NF}')"
   else
-    return 0
+    echo "No SHA-256 verification tool (sha256sum, shasum, or openssl) found. Aborting install." >&2
+    return 1
   fi
   [ "$actual" = "$expected" ]
 }
 
 if command -v curl >/dev/null 2>&1; then
   if curl -fsSL "$RELEASE_URL" -o "$TMPDIR/$ASSET" 2>/dev/null; then
-    if curl -fsSL "$CHECKSUMS_URL" -o "$TMPDIR/checksums.txt" 2>/dev/null; then
-      EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a || $2 == ("*" a) {print $1; exit}' "$TMPDIR/checksums.txt")"
-      if [ -n "$EXPECTED_SHA" ] && ! verify_sha256 "$TMPDIR/$ASSET" "$EXPECTED_SHA"; then
-        echo "Checksum mismatch for $ASSET. Aborting install." >&2
-        exit 1
-      fi
+    if ! curl -fsSL "$CHECKSUMS_URL" -o "$TMPDIR/checksums.txt" 2>/dev/null; then
+      echo "Failed to download checksums.txt for SHA-256 verification. Aborting install." >&2
+      exit 1
+    fi
+    EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a || $2 == ("*" a) {print $1; exit}' "$TMPDIR/checksums.txt")"
+    if [ -z "$EXPECTED_SHA" ]; then
+      echo "Missing SHA-256 checksum entry for $ASSET in checksums.txt. Aborting install." >&2
+      exit 1
+    fi
+    if ! verify_sha256 "$TMPDIR/$ASSET" "$EXPECTED_SHA"; then
+      echo "Checksum mismatch for $ASSET. Aborting install." >&2
+      exit 1
     fi
     tar -xzf "$TMPDIR/$ASSET" -C "$TMPDIR"
     if [ -f "$TMPDIR/$BIN_NAME" ]; then
       chmod +x "$TMPDIR/$BIN_NAME"
       mv -f "$TMPDIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
-      echo "Installed prebuilt binary: $INSTALL_DIR/$BIN_NAME"
+      echo "Installed prebuilt binary (SHA-256 verified): $INSTALL_DIR/$BIN_NAME"
+      print_path_hint
       exit 0
     fi
   fi
@@ -82,8 +106,4 @@ else
 fi
 chmod +x "$INSTALL_DIR/$BIN_NAME"
 echo "Installed: $INSTALL_DIR/$BIN_NAME"
-
-case ":${PATH}:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) echo "Note: add $INSTALL_DIR to your PATH (or invoke $INSTALL_DIR/$BIN_NAME directly)." ;;
-esac
+print_path_hint
