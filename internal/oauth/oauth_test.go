@@ -278,3 +278,205 @@ func TestVaultCrossProcessSyncAnd401WithoutRefresh(t *testing.T) {
 		t.Fatalf("expected daemon vault to sync token deletion from CLI")
 	}
 }
+
+func TestValidateEndpointURLSecurity(t *testing.T) {
+	bad := []struct {
+		raw          string
+		requireHTTPS bool
+	}{
+		{"file:///etc/passwd", false},
+		{"javascript:alert(1)", false},
+		{"http://mcp.swiggy.com/auth", false},
+		{"http://evil.example/oauth", false},
+		{"http://127.0.0.1:8080/auth", true},
+		{"https://", false},
+	}
+	for _, tc := range bad {
+		if err := oauth.ValidateEndpointURL(tc.raw, tc.requireHTTPS); err == nil {
+			t.Fatalf("expected ValidateEndpointURL(%q, %v) to fail", tc.raw, tc.requireHTTPS)
+		}
+	}
+	good := []struct {
+		raw          string
+		requireHTTPS bool
+	}{
+		{"https://mcp.swiggy.com/auth/authorize", true},
+		{"https://auth.zepto.co.in/token", false},
+		{"http://127.0.0.1:8080/token", false},
+		{"http://localhost:9999/authorize", false},
+	}
+	for _, tc := range good {
+		if err := oauth.ValidateEndpointURL(tc.raw, tc.requireHTTPS); err != nil {
+			t.Fatalf("expected ValidateEndpointURL(%q, %v) to pass, got %v", tc.raw, tc.requireHTTPS, err)
+		}
+	}
+}
+
+func TestDeleteProviderTokensAndSharedClientSync(t *testing.T) {
+	v, err := oauth.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const swiggyIssuer = "https://mcp.swiggy.com/auth"
+	// Store token under swiggy_instamart ONLY (not swiggy_food), then verify umbrella disconnect removes it.
+	if err := v.SaveToken(oauth.TokenRecord{
+		ProviderID:   "swiggy_instamart",
+		Issuer:       swiggyIssuer,
+		AccessToken:  "sw_im_tok",
+		RefreshToken: "sw_ref",
+		ClientID:     "client_old",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Saving swiggy_food with rotated ClientID must propagate ClientID to sibling swiggy_instamart.
+	if err := v.SaveToken(oauth.TokenRecord{
+		ProviderID:   "swiggy_food",
+		Issuer:       swiggyIssuer,
+		AccessToken:  "sw_food_tok",
+		RefreshToken: "sw_ref_2",
+		ClientID:     "client_new",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	imTok, ok := v.GetToken("swiggy_instamart", swiggyIssuer)
+	if !ok || imTok.ClientID != "client_new" || imTok.AccessToken != "sw_food_tok" {
+		t.Fatalf("expected shared-issuer ClientID & token sync on swiggy_instamart, got ok=%v tok=%+v", ok, imTok)
+	}
+
+	// Delete swiggy_food alone first, then umbrella disconnect swiggy -> must clear swiggy_instamart too!
+	if err := v.DeleteProviderTokens("swiggy_food", "", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.DeleteProviderTokens("swiggy_food", swiggyIssuer, "swiggy_", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := v.GetToken("swiggy_instamart", swiggyIssuer); ok {
+		t.Fatalf("expected umbrella swiggy disconnect to clear swiggy_instamart token")
+	}
+}
+
+func TestStartLoopbackAuthAsync(t *testing.T) {
+	var base string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mcp":
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+base+`/.well-known/oauth-protected-resource"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/.well-known/oauth-protected-resource":
+			_ = json.NewEncoder(w).Encode(oauth.ProtectedResourceMetadata{
+				Resource:             base,
+				AuthorizationServers: []string{base},
+			})
+		case "/.well-known/oauth-authorization-server":
+			_ = json.NewEncoder(w).Encode(oauth.AuthServerMetadata{
+				Issuer:                        base,
+				AuthorizationEndpoint:         base + "/authorize",
+				TokenEndpoint:                 base + "/token",
+				RegistrationEndpoint:          base + "/register",
+				CodeChallengeMethodsSupported: []string{"S256"},
+			})
+		case "/register":
+			_ = json.NewEncoder(w).Encode(map[string]string{"client_id": "async_cli"})
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "async_tok_ok", "expires_in": 3600})
+		}
+	}))
+	defer srv.Close()
+	base = srv.URL
+
+	v, err := oauth.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneHook := make(chan oauth.TokenRecord, 1)
+	pa, err := oauth.StartLoopbackAuth(context.Background(), v, srv.Client(), oauth.ConnectOptions{
+		ProviderID:  "zomato",
+		DisplayName: "Zomato",
+		Endpoint:    base + "/mcp",
+		NoBrowser:   true,
+		Timeout:     5 * time.Second,
+		OnComplete: func(tok oauth.TokenRecord, err error) {
+			if err == nil {
+				doneHook <- tok
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pa.Cancel()
+	if !strings.HasPrefix(pa.AuthURL, base+"/authorize?") {
+		t.Fatalf("unexpected AuthURL: %s", pa.AuthURL)
+	}
+	u, _ := url.Parse(pa.AuthURL)
+	cbURL := u.Query().Get("redirect_uri") + "?code=c123&state=" + u.Query().Get("state")
+	resp, err := http.Get(cbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	select {
+	case tok := <-doneHook:
+		if tok.AccessToken != "async_tok_ok" {
+			t.Fatalf("unexpected async token: %+v", tok)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for async OnComplete")
+	}
+}
+
+func TestBearerTransport401AfterRefreshYieldsAuthRequiredError(t *testing.T) {
+	var base string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mcp":
+			// Reject both original and refreshed token with HTTP 401.
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+base+`/.well-known/oauth-protected-resource"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/.well-known/oauth-protected-resource":
+			_ = json.NewEncoder(w).Encode(oauth.ProtectedResourceMetadata{
+				Resource:             base,
+				AuthorizationServers: []string{base},
+			})
+		case "/.well-known/oauth-authorization-server":
+			_ = json.NewEncoder(w).Encode(oauth.AuthServerMetadata{
+				Issuer:                base,
+				AuthorizationEndpoint: base + "/authorize",
+				TokenEndpoint:         base + "/token",
+			})
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "still_rejected_tok", "refresh_token": "ref_2", "expires_in": 3600})
+		}
+	}))
+	defer srv.Close()
+	base = srv.URL
+
+	v, err := oauth.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = v.SaveToken(oauth.TokenRecord{
+		ProviderID:   "zomato",
+		Issuer:       base,
+		ClientID:     "cli_1",
+		AccessToken:  "old_tok",
+		RefreshToken: "ref_1",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	})
+
+	rt := &oauth.BearerTransport{
+		Base:       srv.Client().Transport,
+		Vault:      v,
+		ProviderID: "zomato",
+		Endpoint:   base + "/mcp",
+		Issuer:     base,
+		HTTPClient: srv.Client(),
+	}
+	hc := &http.Client{Transport: rt, Timeout: 5 * time.Second}
+	_, err = hc.Post(base+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	var authErr *oauth.AuthRequiredError
+	if !errors.As(err, &authErr) || authErr.ProviderID != "zomato" {
+		t.Fatalf("expected *oauth.AuthRequiredError when refreshed token is still rejected with 401, got %v", err)
+	}
+}
