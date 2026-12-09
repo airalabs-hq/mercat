@@ -1,7 +1,7 @@
 class Mercat < Formula
-  desc "Token-optimized, firewall-gated Indian food, grocery & dine-in MCP hub"
+  desc "Token-optimized, firewall-gated Indian food, grocery, shopping & dine-in MCP hub"
   homepage "https://github.com/airalabs-hq/mercat"
-  version "0.1.0"
+  version "0.2.0"
 
   on_macos do
     on_arm do
