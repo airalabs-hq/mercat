@@ -97,7 +97,7 @@ mercat connect zomato    # Authorizes Zomato Food & Dining
 mercat connect zepto     # Authorizes Zepto Quick Commerce
 ```
 
-Add `--mode read_only` during agent setup to expose only the 5 read and compare tools.
+Or connect directly inside your AI agent chat via `mercat_status(connect="swiggy")` (returns a clickable official OAuth 2.1 PKCE link; add `--force` on CLI or `force=true` in MCP to re-authenticate). Add `--mode read_only` during agent setup to expose only the 5 read and compare tools.
 
 <details>
 <summary>Homebrew, Scoop, Amazon/Flipkart/Blinkit adapters &amp; automated agent setup (<code>llms.txt</code> / <code>SKILL.md</code>)</summary>
@@ -136,7 +136,7 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 ## Tools
 
-9 consolidated tools (`4,556 B` wire schema). Pass `--mode read_only` to expose only the 5 read and compare tools.
+9 consolidated tools (`4,698 B` live wire schema). Pass `--mode read_only` to expose only the 5 read and compare tools.
 
 <div align="center">
   <picture>
@@ -171,8 +171,8 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 | **Flipkart** | Pluggable `Provider` slot (`shopping`, `grocery`) | Defaults to `not_configured` (`MERCAT_FLIPKART_ENDPOINT` / `adapters.json`) |
 
 - **No brittle HTML scraping or anti-bot bypasses.** Unauthenticated requests never forge cookies or solve challenges.
-- **No silent checkout or unverified fee bookings.** `mercat_checkout(action="place")` binds a SHA-256 cart digest and authoritative live cart address to a single-use human confirmation token; `mercat_dinein(action="book")` fails closed whenever slot fee terms are non-zero or unverified.
-- **Localhost only.** Binds strictly to `127.0.0.1` loopback (`18743` default) with cross-origin protection across `/mcp`, `/acp/*`, and `/events`.
+- **No silent checkout or unverified fee bookings.** `mercat_checkout(action="place")` binds a SHA-256 cart digest (items, total, `address_id`, and authoritative live cart address) to a single-use human confirmation token and fails closed on empty/unverified totals or addresses; `mercat_dinein(action="book")` binds venue/slot/time/party-size/fee exposure and fails closed whenever slot fee terms are non-zero or unverified.
+- **Localhost only.** Binds strictly to `127.0.0.1` loopback (`18743` default, persisted in `config.json` on port fallback) with cross-origin protection across `/mcp`, `/acp/*`, `/oauth/start`, and `/events`.
 
 </details>
 
@@ -203,13 +203,13 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 ## Token Benchmarks
 
-Measured on Apple M4 (`CGO_ENABLED=0`, `mercat benchmark` + `go test -bench=BenchmarkServerHotPaths` comparing 6 raw upstream MCPs against `mercat`).
+Measured on Apple M4 (`CGO_ENABLED=0`, live `mercat` HTTP wire JSON and compact formatter via `mercat benchmark` + `go test -bench=BenchmarkServerHotPaths` against modeled 6-MCP upstream fixtures).
 
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/benchmarks-light.svg" />
-    <img src=".github/assets/benchmarks-light.svg" alt="mercat benchmarks: 89.5% token reduction, 0.110 ms tools/list, 0.79 ms cross-platform compare" width="100%" />
+    <img src=".github/assets/benchmarks-light.svg" alt="mercat benchmarks: 89.4% token reduction, 92.6% schema reduction, sub-millisecond local MCP latency" width="100%" />
   </picture>
 </div>
 
@@ -244,8 +244,10 @@ One background `mercat serve` process holds OAuth 2.1 PKCE sessions in `~/.merca
 ```bash
 mercat connect --agent auto         # Start local daemon and wire installed AI agents
 mercat connect swiggy               # Loopback OAuth 2.1 PKCE for all 4 Swiggy MCPs
+mercat connect swiggy --force       # Force fresh OAuth re-authentication
 mercat connect zomato               # Loopback OAuth 2.1 PKCE for Zomato
 mercat connect zepto                # Loopback OAuth 2.1 PKCE for Zepto
+mercat disconnect swiggy            # Clear all Swiggy tokens across verticals
 mercat probe                        # Verify RFC 9728/8414 discovery endpoints
 mercat status                       # Check daemon, provider links, and firewall state
 ```
