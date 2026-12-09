@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/airalabs-hq/mercat/internal/oauth"
 	"github.com/airalabs-hq/mercat/internal/providers"
 )
+
+var relDaysRe = regexp.MustCompile(`(?i)\b(\d+)\s*days?\b`)
 
 // CompareRequest specifies cross-platform comparison parameters.
 type CompareRequest struct {
@@ -74,6 +78,9 @@ type BasketSummary struct {
 	DiscountINR   float64  `json:"discount_inr"`
 	LandedTotal   float64  `json:"landed_total_inr"`
 	ETAMins       int      `json:"eta_mins"`
+	ETAText       string   `json:"eta_text,omitempty"`
+	etaDays       int
+	hasETADays    bool
 	MissingItems  []string `json:"missing_items,omitempty"`
 	LineSummaries []string `json:"line_summaries,omitempty"`
 }
@@ -116,16 +123,28 @@ func Run(ctx context.Context, mgr *providers.Manager, req CompareRequest, blocke
 		return report, fmt.Errorf("no enabled providers available for vertical %q", req.Vertical)
 	}
 
-	// Basket mode for grocery multi-item list.
-	if len(req.Items) > 0 && req.Vertical == providers.VerticalGrocery {
+	// Basket mode for multi-item list (grocery or shopping).
+	if len(req.Items) > 0 && (req.Vertical == providers.VerticalGrocery || req.Vertical == providers.VerticalShopping || strings.TrimSpace(req.Query) == "") {
+		const maxBasketItems = 20
 		cleaned := make([]string, 0, len(req.Items))
+		seen := make(map[string]bool, len(req.Items))
 		for _, it := range req.Items {
-			if t := strings.TrimSpace(it); t != "" {
-				cleaned = append(cleaned, t)
+			t := strings.TrimSpace(it)
+			if t == "" {
+				continue
+			}
+			key := strings.ToLower(t)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			cleaned = append(cleaned, t)
+			if len(cleaned) >= maxBasketItems {
+				break
 			}
 		}
 		if len(cleaned) == 0 {
-			return report, errors.New("items[] contains no non-empty grocery queries")
+			return report, errors.New("items[] contains no non-empty queries")
 		}
 		req.Items = cleaned
 		return runBasketCompare(ctx, mgr, targets, req, report, start)
@@ -184,13 +203,21 @@ func runBasketCompare(ctx context.Context, mgr *providers.Manager, targets []pro
 			defer wg.Done()
 			meta := prov.Meta(ctx)
 			row := make([]hit, len(req.Items))
+			sem := make(chan struct{}, 4) // Bound per-provider concurrency to avoid upstream rate limits.
 			var innerWG sync.WaitGroup
 			for qi, q := range req.Items {
 				innerWG.Add(1)
 				go func(qIdx int, query string) {
 					defer innerWG.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						row[qIdx] = hit{provider: meta, query: query, err: ctx.Err()}
+						return
+					}
 					sr, err := prov.Search(ctx, providers.SearchRequest{
-						Vertical: providers.VerticalGrocery,
+						Vertical: req.Vertical,
 						Query:    query,
 						Area:     req.Area,
 						VegOnly:  req.VegOnly,
@@ -263,6 +290,15 @@ func runBasketCompare(ctx context.Context, mgr *providers.Manager, targets []pro
 			if h.item.ETAMins > sum.ETAMins {
 				sum.ETAMins = h.item.ETAMins
 			}
+			if d, ok := parseDeliveryDays(h.item.ETAText); ok {
+				if !sum.hasETADays || d > sum.etaDays {
+					sum.hasETADays = true
+					sum.etaDays = d
+					sum.ETAText = h.item.ETAText
+				}
+			} else if sum.ETAText == "" && strings.TrimSpace(h.item.ETAText) != "" {
+				sum.ETAText = h.item.ETAText
+			}
 			sum.LineSummaries = append(sum.LineSummaries, fmt.Sprintf("%s %s", h.item.Name, formatINRBrief(h.item.PriceINR)))
 		}
 		if sum.MatchedItems == 0 && firstErr != nil {
@@ -280,15 +316,25 @@ func runBasketCompare(ctx context.Context, mgr *providers.Manager, targets []pro
 
 	if successProviders == 0 {
 		report.Duration = time.Since(start)
-		return report, fmt.Errorf("no connected grocery providers succeeded (%v)", formatNotes(report.ProviderNotes))
+		return report, fmt.Errorf("no connected %s providers succeeded (%v)", req.Vertical, formatNotes(report.ProviderNotes))
 	}
 
 	sort.SliceStable(summaries, func(i, j int) bool {
 		if summaries[i].MatchedItems != summaries[j].MatchedItems {
 			return summaries[i].MatchedItems > summaries[j].MatchedItems
 		}
-		if req.SortBy == "eta" && summaries[i].ETAMins != summaries[j].ETAMins && summaries[i].ETAMins > 0 {
-			return summaries[i].ETAMins < summaries[j].ETAMins
+		if req.SortBy == "eta" {
+			if summaries[i].ETAMins > 0 && summaries[j].ETAMins > 0 && summaries[i].ETAMins != summaries[j].ETAMins {
+				return summaries[i].ETAMins < summaries[j].ETAMins
+			}
+			if summaries[i].hasETADays && summaries[j].hasETADays && summaries[i].etaDays != summaries[j].etaDays {
+				return summaries[i].etaDays < summaries[j].etaDays
+			}
+			iHas := summaries[i].ETAMins > 0 || summaries[i].hasETADays
+			jHas := summaries[j].ETAMins > 0 || summaries[j].hasETADays
+			if iHas != jHas {
+				return iHas
+			}
 		}
 		return summaries[i].LandedTotal < summaries[j].LandedTotal
 	})
@@ -405,10 +451,22 @@ func clusterAndRank(opts []OfferOption, sortBy string, limit int) []ComparisonGr
 		}
 		var savings float64
 		if len(cl.options) >= 2 && best.LandedCostINR > 0 {
+			var bestSpec *UnitSpec
+			if sp, ok := ParsePackUnit(best.PackSize, best.ItemName); ok {
+				cp := sp
+				bestSpec = &cp
+			}
 			for _, other := range cl.options[1:] {
 				if other.ProviderID != best.ProviderID && other.LandedCostINR > best.LandedCostINR {
-					savings = round2(other.LandedCostINR - best.LandedCostINR)
-					break
+					var otherSpec *UnitSpec
+					if sp, ok := ParsePackUnit(other.PackSize, other.ItemName); ok {
+						cp := sp
+						otherSpec = &cp
+					}
+					if compatiblePackSpec(bestSpec, otherSpec) {
+						savings = round2(other.LandedCostINR - best.LandedCostINR)
+						break
+					}
 				}
 			}
 		}
@@ -454,6 +512,11 @@ func optionLess(a, b OfferOption, sortBy string) bool {
 		if a.ETAMins > 0 && b.ETAMins > 0 && a.ETAMins != b.ETAMins {
 			return a.ETAMins < b.ETAMins
 		}
+		da, oka := parseDeliveryDays(a.ETAText)
+		db, okb := parseDeliveryDays(b.ETAText)
+		if oka && okb && da != db {
+			return da < db
+		}
 	case "rating":
 		if a.Rating != b.Rating {
 			return a.Rating > b.Rating
@@ -478,9 +541,11 @@ var stopWords = map[string]bool{
 }
 
 func normalizeTitleTokens(s string) []string {
-	// Strip pack sizes before similarity clustering so "Amul Taaza 1L" matches "Amul Taaza 500ml" if close,
-	// wait: keep pack digits if different size? Actually keeping pack size separate or normalized helps match equivalent brand+SKU!
-	clean := strings.ToLower(s)
+	// Strip pack sizes before similarity clustering so "Amul Butter 500 g" matches "Amul Butter 500g",
+	// and unit_price mode can compare 500ml vs 1L (compatiblePackSpec guards non-unit_price modes).
+	stripped := multiPackRe.ReplaceAllString(s, " ")
+	stripped = singleQtyRe.ReplaceAllString(stripped, " ")
+	clean := strings.ToLower(stripped)
 	var tokens []string
 	var cur strings.Builder
 	flush := func() {
@@ -531,7 +596,10 @@ func tokenSimilarity(a, b []string) float64 {
 func summarizeErr(err error) string {
 	var authErr *oauth.AuthRequiredError
 	if errors.As(err, &authErr) {
-		return "auth_required (run `mercat connect " + authErr.ProviderID + "`)"
+		if h := strings.TrimSpace(authErr.Hint); h != "" {
+			return "auth_required (" + h + ")"
+		}
+		return "auth_required (call mercat_status(connect=\"" + authErr.ProviderID + "\") or run `mercat connect " + authErr.ProviderID + "`)"
 	}
 	if errors.Is(err, providers.ErrAdapterNotConfigured) {
 		return "not_configured (pluggable adapter slot)"
@@ -563,6 +631,25 @@ func compatiblePackSpec(a, b *UnitSpec) bool {
 		ratio = 1 / ratio
 	}
 	return ratio <= 1.25
+}
+
+func parseDeliveryDays(etaText string) (int, bool) {
+	low := strings.ToLower(strings.TrimSpace(etaText))
+	if low == "" {
+		return 0, false
+	}
+	if strings.Contains(low, "today") || strings.Contains(low, "same day") || strings.Contains(low, "same-day") {
+		return 0, true
+	}
+	if strings.Contains(low, "tomorrow") || strings.Contains(low, "next day") || strings.Contains(low, "next-day") {
+		return 1, true
+	}
+	if m := relDaysRe.FindStringSubmatch(low); len(m) >= 2 {
+		if d, err := strconv.Atoi(m[1]); err == nil && d >= 0 {
+			return d, true
+		}
+	}
+	return 0, false
 }
 
 func formatINRBrief(v float64) string {
