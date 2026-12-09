@@ -4,7 +4,7 @@
 <rect x="1" y="26" width="298" height="108" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
 
 <text x="21" y="60" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14" font-weight="600" letter-spacing="-0.01em">mercat_status</text>
-<text x="21" y="87" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.2">Provider OAuth states, cached tool counts,</text>
+<text x="21" y="87" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.2">Provider OAuth login, cached tool counts,</text>
 <text x="21" y="106" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.2">and active spend firewall policy.</text>
 <rect x="311" y="26" width="298" height="108" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
 
