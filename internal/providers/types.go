@@ -97,9 +97,10 @@ type SearchResult struct {
 	Duration   time.Duration
 }
 
-// MenuRequest requests menu items or SKU details.
+// MenuRequest requests menu items or SKU/product details.
 type MenuRequest struct {
-	RestaurantID string `json:"restaurant_id"`
+	RestaurantID string `json:"restaurant_id,omitempty"`
+	ProductID    string `json:"product_id,omitempty"`
 	Query        string `json:"query,omitempty"`
 	VegOnly      bool   `json:"veg_only,omitempty"`
 	Limit        int    `json:"limit,omitempty"`
@@ -149,6 +150,7 @@ type CartSummary struct {
 	CartID         string     `json:"cart_id,omitempty"`
 	RestaurantID   string     `json:"restaurant_id,omitempty"`
 	RestaurantName string     `json:"restaurant_name,omitempty"`
+	AddressID      string     `json:"address_id,omitempty"`
 	AddressTag     string     `json:"address_tag,omitempty"`
 	AddressText    string     `json:"address_text,omitempty"`
 	Items          []CartLine `json:"items"`
