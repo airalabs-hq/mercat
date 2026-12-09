@@ -16,7 +16,9 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/airalabs-hq/mercat/internal/filelock"
 	"github.com/airalabs-hq/mercat/internal/oauth"
+	"github.com/airalabs-hq/mercat/internal/version"
 )
 
 // DiscoveredTool captures normalized schema metadata for an upstream MCP tool.
@@ -98,38 +100,44 @@ func (c *SchemaCache) Get(providerID string) (CachedProviderSchema, bool) {
 	return e, ok
 }
 
-// Put updates and atomically flushes the schema cache.
+// Put updates and atomically flushes the schema cache under a cross-process advisory file lock.
 func (c *SchemaCache) Put(entry CachedProviderSchema) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.syncFromDiskLocked(true)
-	c.entries[entry.ProviderID] = entry
-	if c.path == "" {
+	run := func() error {
+		c.syncFromDiskLocked(true)
+		c.entries[entry.ProviderID] = entry
+		if c.path == "" {
+			return nil
+		}
+		b, err := json.MarshalIndent(c.entries, "", "  ")
+		if err != nil {
+			return err
+		}
+		var rb [4]byte
+		_, _ = rand.Read(rb[:])
+		tmp := fmt.Sprintf("%s.mercat.%d.%s.tmp", c.path, os.Getpid(), hex.EncodeToString(rb[:]))
+		if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, c.path); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := os.Chmod(c.path, 0o600); err != nil {
+			return err
+		}
+		if fi, err := os.Stat(c.path); err == nil {
+			c.lastInfo = fi
+			c.lastModTime = fi.ModTime()
+			c.lastSize = fi.Size()
+		}
 		return nil
 	}
-	b, err := json.MarshalIndent(c.entries, "", "  ")
-	if err != nil {
-		return err
+	if c.path == "" {
+		return run()
 	}
-	var rb [4]byte
-	_, _ = rand.Read(rb[:])
-	tmp := fmt.Sprintf("%s.mercat.%d.%s.tmp", c.path, os.Getpid(), hex.EncodeToString(rb[:]))
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, c.path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(c.path, 0o600); err != nil {
-		return err
-	}
-	if fi, err := os.Stat(c.path); err == nil {
-		c.lastInfo = fi
-		c.lastModTime = fi.ModTime()
-		c.lastSize = fi.Size()
-	}
-	return nil
+	return filelock.WithLock(c.path+".lock", run)
 }
 
 // CallOutcome holds both the parsed payload and exact raw upstream wire/text bytes for benchmarking.
@@ -155,8 +163,20 @@ type Client struct {
 	discoverMu sync.Mutex
 }
 
+// ClientOptions configures optional static/unauthenticated adapter transport behavior.
+type ClientOptions struct {
+	OptionalAuth bool
+	StaticToken  string
+	AuthHint     string
+}
+
 // NewClient creates a dynamic Streamable HTTP MCP client for a provider endpoint.
 func NewClient(providerID, endpoint, issuer string, vault *oauth.Vault, cache *SchemaCache, baseTransport http.RoundTripper, aliases map[Capability][]string) *Client {
+	return NewClientWithOptions(providerID, endpoint, issuer, ClientOptions{}, vault, cache, baseTransport, aliases)
+}
+
+// NewClientWithOptions creates a dynamic Streamable HTTP MCP client with optional static-token/local-adapter support.
+func NewClientWithOptions(providerID, endpoint, issuer string, opts ClientOptions, vault *oauth.Vault, cache *SchemaCache, baseTransport http.RoundTripper, aliases map[Capability][]string) *Client {
 	if baseTransport == nil {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := dt.Clone()
@@ -169,11 +189,14 @@ func NewClient(providerID, endpoint, issuer string, vault *oauth.Vault, cache *S
 		}
 	}
 	rt := &oauth.BearerTransport{
-		Base:       baseTransport,
-		Vault:      vault,
-		ProviderID: providerID,
-		Endpoint:   endpoint,
-		Issuer:     issuer,
+		Base:         baseTransport,
+		Vault:        vault,
+		ProviderID:   providerID,
+		Endpoint:     endpoint,
+		Issuer:       issuer,
+		OptionalAuth: opts.OptionalAuth,
+		StaticToken:  opts.StaticToken,
+		AuthHint:     opts.AuthHint,
 	}
 	hc := &http.Client{Timeout: 20 * time.Second, Transport: rt}
 	rt.HTTPClient = &http.Client{Timeout: 12 * time.Second, Transport: baseTransport}
@@ -189,7 +212,7 @@ func NewClient(providerID, endpoint, issuer string, vault *oauth.Vault, cache *S
 }
 
 func (c *Client) connect(ctx context.Context) (*sdkmcp.ClientSession, error) {
-	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "mercat", Version: "0.1.0"}, nil)
+	cli := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "mercat", Version: version.Version}, nil)
 	return cli.Connect(ctx, &sdkmcp.StreamableClientTransport{
 		Endpoint:             c.Endpoint,
 		HTTPClient:           c.HTTPClient,
@@ -249,6 +272,11 @@ func (c *Client) EnsureTools(ctx context.Context, forceRefresh bool) ([]Discover
 	}
 	entry, err := c.Discover(ctx)
 	if err != nil {
+		// Never mask authentication/401 failures behind stale cached schemas.
+		var authErr *oauth.AuthRequiredError
+		if errors.As(err, &authErr) {
+			return nil, err
+		}
 		if c.Cache != nil {
 			if fallback, ok := c.Cache.Get(c.ProviderID); ok && len(fallback.Tools) > 0 {
 				return fallback.Tools, nil
@@ -268,7 +296,13 @@ func (c *Client) CallCapability(ctx context.Context, cap Capability, canonicalAr
 	tool, ok := ResolveTool(tools, cap, c.Aliases)
 	if !ok {
 		// Refresh once in case upstream added or renamed tools since last discovery.
-		if refreshed, rErr := c.EnsureTools(ctx, true); rErr == nil {
+		refreshed, rErr := c.EnsureTools(ctx, true)
+		if rErr != nil {
+			var authErr *oauth.AuthRequiredError
+			if errors.As(rErr, &authErr) {
+				return CallOutcome{}, rErr
+			}
+		} else {
 			tools = refreshed
 			tool, ok = ResolveTool(tools, cap, c.Aliases)
 		}
