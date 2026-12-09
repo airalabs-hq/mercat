@@ -6,13 +6,15 @@ import (
 )
 
 var (
-	otpPhraseRe     = regexp.MustCompile(`(?i)\b(otp|verification\s*code|upi\s*pin|pin|passcode|cvv|cvc)\s*(?:is|:|=|-)?\s*([0-9]{3,8})\b`)
+	otpPhraseRe     = regexp.MustCompile(`(?i)\b(otp|verification\s*code|(?:upi|atm|card|debit|credit|wallet|security|m|t)[\s_-]*pin|passcode|cvv|cvc)\s*(?:is|:|=|-)?\s*([0-9]{3,8})\b`)
 	bearerTokenRe   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-]{12,}`)
 	mercatConfirmRe = regexp.MustCompile(`\bmconf_[0-9a-fA-F]{12,}\b`)
+	mercatDaemonRe  = regexp.MustCompile(`\bmcr_(?:ro_)?[0-9a-fA-F]{24,}\b`)
 	cardPanCandRe   = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 )
 
-// RedactSensitive scrubs verification OTPs, CVV/UPI PINs, Luhn-valid payment PANs, and raw bearer/confirmation tokens from untrusted merchant output.
+// RedactSensitive scrubs verification OTPs, CVV/UPI PINs, Luhn-valid payment PANs, and raw bearer/confirmation/daemon tokens from untrusted merchant output.
+// Preserves Indian postal PIN codes (e.g. "Bengaluru PIN 560038") and non-Luhn numeric order IDs.
 func RedactSensitive(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return s
@@ -20,6 +22,7 @@ func RedactSensitive(s string) string {
 	out := otpPhraseRe.ReplaceAllString(s, "$1 [REDACTED_OTP]")
 	out = bearerTokenRe.ReplaceAllString(out, "Bearer [REDACTED_TOKEN]")
 	out = mercatConfirmRe.ReplaceAllString(out, "[REDACTED_CONFIRMATION]")
+	out = mercatDaemonRe.ReplaceAllString(out, "[REDACTED_TOKEN]")
 	out = cardPanCandRe.ReplaceAllStringFunc(out, func(match string) string {
 		digits := stripNonDigits(match)
 		if len(digits) >= 13 && len(digits) <= 19 && passesLuhn(digits) {
