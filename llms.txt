@@ -11,17 +11,17 @@ Goal: Connect the current AI agent to Indian food delivery, quick-commerce groce
 2. Start daemon, verify MCP tools, and auto-configure installed AI agents in parallel:
    ~/.local/bin/mercat connect --agent auto --json
 
-3. Connect official Streamable HTTP MCP providers via local OAuth 2.1 PKCE + AES-256-GCM 0600 vault:
-   ~/.local/bin/mercat connect swiggy   # Swiggy Food, Instamart, Dineout, Scenes
+3. Connect official Streamable HTTP MCP providers via local OAuth 2.1 PKCE + AES-256-GCM 0600 vault (from CLI or directly inside chat via `mercat_status(connect="swiggy|zomato|zepto")`):
+   ~/.local/bin/mercat connect swiggy   # Swiggy Food, Instamart, Dineout, Scenes (add --force to re-auth)
    ~/.local/bin/mercat connect zomato   # Zomato Food & Dining
    ~/.local/bin/mercat connect zepto    # Zepto Quick Commerce
    (Pluggable slots for Blinkit, Amazon India, and Flipkart: set MERCAT_BLINKIT_ENDPOINT / MERCAT_AMAZON_ENDPOINT / MERCAT_FLIPKART_ENDPOINT or ~/.mercat/adapters.json; no scraping bundled.)
 
 ## 9 Orthogonal Tools (5 in --mode read_only)
 
-- `mercat_status`: List connected providers, cached upstream tool counts, and active spend firewall policy.
+- `mercat_status`: List connected providers, cached upstream tool counts, and active spend firewall policy; in full mode, pass `connect="swiggy|zomato|zepto"` (optional `force=true`, `open_browser=true`) to start an allowlisted loopback OAuth 2.1 PKCE session and return a clickable auth URL without blocking.
 - `mercat_search`: Search across food, grocery, shopping, dinein, or experiences with stripped image/tracking bloat.
-- `mercat_compare`: Parallel cross-platform landed-cost (item + delivery + fees - coupon/bank discount), unit-price (Rs/kg, Rs/L, Rs/pc), and ETA comparison across Swiggy, Zomato, Zepto, and any configured Blinkit, Amazon India, or Flipkart adapters. Supports single items and multi-item `items[]` grocery baskets.
+- `mercat_compare`: Parallel cross-platform landed-cost (item + delivery + fees - coupon/bank discount), unit-price (Rs/kg, Rs/L, Rs/pc), and ETA comparison across Swiggy, Zomato, Zepto, and any configured Blinkit, Amazon India, or Flipkart adapters. Supports single items and multi-item `items[]` grocery or shopping baskets.
 - `mercat_catalog`: Fetch normalized restaurant menu or retail/grocery product specs (`vendor_id`, `restaurant_id`, or `product_id`).
 - `mercat_orders`: List active or past orders and bookings across connected providers.
 - `mercat_cart`: View, add, update, remove, clear, or apply coupons on draft carts without ordering.
