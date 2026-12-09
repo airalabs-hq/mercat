@@ -272,3 +272,118 @@ func TestParallelShoppingCompareAmazonVsFlipkart(t *testing.T) {
 		t.Fatalf("unexpected shopping compare result: best=%+v savings=%v", g.Best, g.SavingsINR)
 	}
 }
+
+func TestPackSpacingUnitPriceClusteringAndRelativeETASort(t *testing.T) {
+	// 1. "500 g" vs "500g" must cluster into a single cross-listed group with valid savings.
+	mgr := providers.NewEmptyManager()
+	mgr.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "swiggy_instamart", DisplayName: "Swiggy Instamart", Verticals: []providers.Vertical{providers.VerticalGrocery}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "swiggy_instamart", ProviderName: "Swiggy Instamart", ID: "im1", Name: "Amul Butter 500 g", PackSize: "500 g", PriceINR: 285, InStock: true},
+		},
+	})
+	mgr.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "zepto", DisplayName: "Zepto", Verticals: []providers.Vertical{providers.VerticalGrocery}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "zepto", ProviderName: "Zepto", ID: "zp1", Name: "Amul Butter 500g", PackSize: "500g", PriceINR: 275, InStock: true},
+		},
+	})
+	rep, err := compare.Run(context.Background(), mgr, compare.CompareRequest{
+		Vertical: providers.VerticalGrocery, Query: "Amul Butter", SortBy: "landed_cost",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Groups) != 1 || !rep.Groups[0].CrossListed || rep.Groups[0].SavingsINR != 10 {
+		t.Fatalf("expected 500 g and 500g to cluster with ₹10 savings, got %+v", rep.Groups)
+	}
+
+	// 2. sort_by=unit_price clusters 500 ml vs 1 L, picks better per-L value, and does NOT report misleading absolute SavingsINR.
+	mgr2 := providers.NewEmptyManager()
+	mgr2.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "swiggy_instamart", DisplayName: "Swiggy Instamart", Verticals: []providers.Vertical{providers.VerticalGrocery}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "swiggy_instamart", ProviderName: "Swiggy Instamart", ID: "im_500", Name: "Amul Taaza Milk 500 ml", PackSize: "500 ml", PriceINR: 30, InStock: true},
+		},
+	})
+	mgr2.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "zepto", DisplayName: "Zepto", Verticals: []providers.Vertical{providers.VerticalGrocery}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "zepto", ProviderName: "Zepto", ID: "zp_1l", Name: "Amul Taaza Milk 1 L", PackSize: "1 L", PriceINR: 54, InStock: true},
+		},
+	})
+	rep2, err := compare.Run(context.Background(), mgr2, compare.CompareRequest{
+		Vertical: providers.VerticalGrocery, Query: "Amul Taaza", SortBy: "unit_price",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep2.Groups) != 1 || !rep2.Groups[0].CrossListed || rep2.Groups[0].Best.ProviderID != "zepto" {
+		t.Fatalf("expected unit_price to cluster 500ml vs 1L and pick zepto (₹54/L < ₹60/L), got %+v", rep2.Groups)
+	}
+	if rep2.Groups[0].SavingsINR != 0 {
+		t.Fatalf("expected SavingsINR == 0 across mismatched pack sizes (500ml vs 1L), got %v", rep2.Groups[0].SavingsINR)
+	}
+
+	// 3. sort_by=eta on shopping orders Today < Tomorrow < 3 days.
+	mgr3 := providers.NewEmptyManager()
+	mgr3.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "amazon", DisplayName: "Amazon India", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "amazon", ProviderName: "Amazon India", Vertical: providers.VerticalShopping, ID: "a1", Name: "USB-C Cable 2m", PriceINR: 499, ETAText: "3 days", InStock: true},
+		},
+	})
+	mgr3.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "flipkart", DisplayName: "Flipkart", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "flipkart", ProviderName: "Flipkart", Vertical: providers.VerticalShopping, ID: "f1", Name: "USB-C Cable 2m", PriceINR: 520, ETAText: "Tomorrow", InStock: true},
+		},
+	})
+	rep3, err := compare.Run(context.Background(), mgr3, compare.CompareRequest{
+		Vertical: providers.VerticalShopping, Query: "USB-C Cable", SortBy: "eta",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep3.Groups) != 1 || rep3.Groups[0].Best.ProviderID != "flipkart" {
+		t.Fatalf("expected Tomorrow (flipkart) to beat 3 days (amazon) on sort_by=eta, got %+v", rep3.Groups)
+	}
+
+	// 4. Multi-item shopping basket deduplicates case-insensitively, ignores blanks, and supports sort_by=eta via delivery days.
+	mgr4 := providers.NewEmptyManager()
+	mgr4.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "amazon", DisplayName: "Amazon India", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "amazon", ProviderName: "Amazon India", Vertical: providers.VerticalShopping, ID: "a1", Name: "USB-C Cable", PriceINR: 499, ETAText: "3 days", InStock: true},
+			{ProviderID: "amazon", ProviderName: "Amazon India", Vertical: providers.VerticalShopping, ID: "a2", Name: "Wireless Mouse", PriceINR: 1200, ETAText: "Tomorrow", InStock: true},
+		},
+	})
+	mgr4.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "flipkart", DisplayName: "Flipkart", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "flipkart", ProviderName: "Flipkart", Vertical: providers.VerticalShopping, ID: "f1", Name: "USB-C Cable", PriceINR: 549, ETAText: "Tomorrow", InStock: true},
+			{ProviderID: "flipkart", ProviderName: "Flipkart", Vertical: providers.VerticalShopping, ID: "f2", Name: "Wireless Mouse", PriceINR: 1350, ETAText: "Tomorrow", InStock: true},
+		},
+	})
+	rep4, err := compare.Run(context.Background(), mgr4, compare.CompareRequest{
+		Vertical: providers.VerticalShopping,
+		Items:    []string{"USB-C Cable", "  ", "usb-c cable", "Wireless Mouse"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep4.Basket) != 2 || rep4.Basket[0].ProviderID != "amazon" || rep4.Basket[0].RequestedCnt != 2 || rep4.Basket[0].LandedTotal != 1699 {
+		t.Fatalf("expected deduplicated 2-item shopping basket won by amazon at ₹1699, got %+v", rep4.Basket)
+	}
+	rep4ETA, err := compare.Run(context.Background(), mgr4, compare.CompareRequest{
+		Vertical: providers.VerticalShopping,
+		Items:    []string{"USB-C Cable", "Wireless Mouse"},
+		SortBy:   "eta",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep4ETA.Basket) != 2 || rep4ETA.Basket[0].ProviderID != "flipkart" {
+		t.Fatalf("expected Tomorrow basket (flipkart) to win shopping basket sort_by=eta over 3 days (amazon), got %+v", rep4ETA.Basket)
+	}
+}
