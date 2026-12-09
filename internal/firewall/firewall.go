@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/airalabs-hq/mercat/internal/filelock"
 )
 
 // Policy controls mercat's SAFE-BY-DEFAULT spend, address, and confirmation guardrails.
@@ -50,6 +52,7 @@ type ApprovalChallenge struct {
 	CartDigest         string    `json:"cart_digest,omitempty"`
 	QuotedTotalINR     float64   `json:"quoted_total_inr"`
 	CancellationFeeINR float64   `json:"cancellation_fee_inr,omitempty"`
+	AddressID          string    `json:"address_id,omitempty"`
 	AddressTag         string    `json:"address_tag,omitempty"`
 	AddressText        string    `json:"address_text,omitempty"`
 	Summary            string    `json:"summary"`
@@ -98,6 +101,7 @@ type Engine struct {
 	mu          sync.Mutex
 	dir         string
 	statePath   string
+	lockPath    string
 	auditPath   string
 	lastInfo    os.FileInfo
 	lastModTime time.Time
@@ -115,9 +119,9 @@ func (e *DeniedError) Error() string {
 	return fmt.Sprintf("FIREWALL_BLOCKED [%s]: %s", e.Code, e.Message)
 }
 
-// ComputeCartDigest produces a deterministic SHA-256 commitment over cart contents, total, and address.
-// Binding tokens to this digest blocks cart-swap tampering between preview and place.
-func ComputeCartDigest(providerID, vendorName, cartID, addrTag, addrText string, totalINR float64, itemSpecs []string) string {
+// ComputeCartDigest produces a deterministic SHA-256 commitment over cart contents, total, address ID, and address text.
+// Binding tokens to this digest blocks cart-swap and address_id redirection tampering between preview and place.
+func ComputeCartDigest(providerID, vendorName, cartID, addressID, addrTag, addrText string, totalINR float64, itemSpecs []string) string {
 	sortedItems := append([]string(nil), itemSpecs...)
 	sort.Strings(sortedItems)
 	h := sha256.New()
@@ -128,6 +132,7 @@ func ComputeCartDigest(providerID, vendorName, cartID, addrTag, addrText string,
 	writePart(providerID)
 	writePart(vendorName)
 	writePart(cartID)
+	writePart(addressID)
 	writePart(addrTag)
 	writePart(addrText)
 	writePart(fmt.Sprintf("%.2f", totalINR))
@@ -135,6 +140,23 @@ func ComputeCartDigest(providerID, vendorName, cartID, addrTag, addrText string,
 		writePart(it)
 	}
 	return "cart_" + hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// ComputeDineinDigest produces a deterministic SHA-256 commitment over a table reservation's exact venue, slot, time, party size, and fee exposure.
+func ComputeDineinDigest(providerID, venueID, slotID, date, timeStr string, partySize int, exposureINR float64) string {
+	h := sha256.New()
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(s))))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(providerID)
+	writePart(venueID)
+	writePart(slotID)
+	writePart(date)
+	writePart(timeStr)
+	writePart(fmt.Sprintf("%d", partySize))
+	writePart(fmt.Sprintf("%.2f", exposureINR))
+	return "dine_" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Open opens or initializes the firewall engine in dataDir.
@@ -148,6 +170,7 @@ func Open(dataDir string) (*Engine, error) {
 	e := &Engine{
 		dir:       dataDir,
 		statePath: filepath.Join(dataDir, "firewall.json"),
+		lockPath:  filepath.Join(dataDir, "firewall.lock"),
 		auditPath: filepath.Join(dataDir, "audit.jsonl"),
 		state: persistedState{
 			Policy:     DefaultPolicy(),
@@ -157,6 +180,15 @@ func Open(dataDir string) (*Engine, error) {
 	}
 	e.syncFromDiskLocked(true)
 	return e, nil
+}
+
+func (e *Engine) withMutationLock(fn func() error) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return filelock.WithLock(e.lockPath, func() error {
+		e.syncFromDiskLocked(true)
+		return fn()
+	})
 }
 
 // syncFromDiskLocked reloads firewall.json whenever another process (e.g. CLI vs daemon) atomically replaced it.
@@ -313,27 +345,25 @@ func (e *Engine) isBlockedLocked(providerID string) bool {
 
 // LockAll locks all live paid actions (allowed from both CLI and MCP as a tighten-only safety switch).
 func (e *Engine) LockAll() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	e.state.Policy.LockAll = true
-	e.state.Policy.CheckoutMode = "locked"
-	e.state.Policy.UpdatedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{Event: "policy_lock", Decision: "locked"})
-	return e.saveLocked()
+	return e.withMutationLock(func() error {
+		e.state.Policy.LockAll = true
+		e.state.Policy.CheckoutMode = "locked"
+		e.state.Policy.UpdatedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{Event: "policy_lock", Decision: "locked"})
+		return e.saveLocked()
+	})
 }
 
 // Unlock restores confirm_required safe mode (CLI-only).
 func (e *Engine) Unlock() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	e.state.Policy.LockAll = false
-	e.state.Policy.CheckoutMode = "confirm_required"
-	e.state.Policy.RequireHumanToken = true
-	e.state.Policy.UpdatedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{Event: "policy_unlock", Decision: "confirm_required"})
-	return e.saveLocked()
+	return e.withMutationLock(func() error {
+		e.state.Policy.LockAll = false
+		e.state.Policy.CheckoutMode = "confirm_required"
+		e.state.Policy.RequireHumanToken = true
+		e.state.Policy.UpdatedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{Event: "policy_unlock", Decision: "confirm_required"})
+		return e.saveLocked()
+	})
 }
 
 // BlockProvider blocks a provider from all MCP access (allowed from both CLI and MCP).
@@ -342,48 +372,45 @@ func (e *Engine) BlockProvider(providerID string) error {
 	if providerID == "" {
 		return errors.New("provider_id is required")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	if !e.isBlockedLocked(providerID) {
-		e.state.Policy.BlockedProviders = append(e.state.Policy.BlockedProviders, providerID)
-		e.state.Policy.UpdatedAt = time.Now().UTC()
-		e.appendAuditLocked(AuditEntry{Event: "block_provider", ProviderID: providerID, Decision: "blocked"})
-		return e.saveLocked()
-	}
-	return nil
+	return e.withMutationLock(func() error {
+		if !e.isBlockedLocked(providerID) {
+			e.state.Policy.BlockedProviders = append(e.state.Policy.BlockedProviders, providerID)
+			e.state.Policy.UpdatedAt = time.Now().UTC()
+			e.appendAuditLocked(AuditEntry{Event: "block_provider", ProviderID: providerID, Decision: "blocked"})
+			return e.saveLocked()
+		}
+		return nil
+	})
 }
 
 // UnblockProvider removes a provider from the blocklist (CLI-only).
 func (e *Engine) UnblockProvider(providerID string) error {
 	providerID = strings.ToLower(strings.TrimSpace(providerID))
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	kept := make([]string, 0, len(e.state.Policy.BlockedProviders))
-	for _, p := range e.state.Policy.BlockedProviders {
-		if strings.ToLower(strings.TrimSpace(p)) != providerID {
-			kept = append(kept, p)
+	return e.withMutationLock(func() error {
+		kept := make([]string, 0, len(e.state.Policy.BlockedProviders))
+		for _, p := range e.state.Policy.BlockedProviders {
+			if strings.ToLower(strings.TrimSpace(p)) != providerID {
+				kept = append(kept, p)
+			}
 		}
-	}
-	e.state.Policy.BlockedProviders = kept
-	e.state.Policy.UpdatedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{Event: "unblock_provider", ProviderID: providerID, Decision: "unblocked"})
-	return e.saveLocked()
+		e.state.Policy.BlockedProviders = kept
+		e.state.Policy.UpdatedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{Event: "unblock_provider", ProviderID: providerID, Decision: "unblocked"})
+		return e.saveLocked()
+	})
 }
 
 // SetMaxSpendINR updates the maximum INR spend cap per order (CLI-only).
 func (e *Engine) SetMaxSpendINR(maxINR float64) error {
-	if maxINR < 0 {
-		return errors.New("max spend cap cannot be negative")
+	if maxINR <= 0 {
+		return errors.New("max spend cap must be positive (use 'mercat firewall lock' to pause all spending)")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	e.state.Policy.MaxSpendINR = maxINR
-	e.state.Policy.UpdatedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{Event: "set_max_spend", AmountINR: maxINR, Decision: "updated"})
-	return e.saveLocked()
+	return e.withMutationLock(func() error {
+		e.state.Policy.MaxSpendINR = maxINR
+		e.state.Policy.UpdatedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{Event: "set_max_spend", AmountINR: maxINR, Decision: "updated"})
+		return e.saveLocked()
+	})
 }
 
 // AllowAddress adds an allowed delivery address tag or substring guardrail (CLI-only).
@@ -392,36 +419,34 @@ func (e *Engine) AllowAddress(rule string) error {
 	if rule == "" {
 		return errors.New("address rule cannot be empty")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	for _, existing := range e.state.Policy.AllowedAddresses {
-		if strings.EqualFold(existing, rule) {
-			return nil
+	return e.withMutationLock(func() error {
+		for _, existing := range e.state.Policy.AllowedAddresses {
+			if strings.EqualFold(existing, rule) {
+				return nil
+			}
 		}
-	}
-	e.state.Policy.AllowedAddresses = append(e.state.Policy.AllowedAddresses, rule)
-	e.state.Policy.UpdatedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{Event: "allow_address", Address: rule, Decision: "updated"})
-	return e.saveLocked()
+		e.state.Policy.AllowedAddresses = append(e.state.Policy.AllowedAddresses, rule)
+		e.state.Policy.UpdatedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{Event: "allow_address", Address: rule, Decision: "updated"})
+		return e.saveLocked()
+	})
 }
 
 // RemoveAddress removes an address rule (CLI-only).
 func (e *Engine) RemoveAddress(rule string) error {
 	rule = strings.TrimSpace(rule)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	kept := make([]string, 0, len(e.state.Policy.AllowedAddresses))
-	for _, existing := range e.state.Policy.AllowedAddresses {
-		if !strings.EqualFold(existing, rule) {
-			kept = append(kept, existing)
+	return e.withMutationLock(func() error {
+		kept := make([]string, 0, len(e.state.Policy.AllowedAddresses))
+		for _, existing := range e.state.Policy.AllowedAddresses {
+			if !strings.EqualFold(existing, rule) {
+				kept = append(kept, existing)
+			}
 		}
-	}
-	e.state.Policy.AllowedAddresses = kept
-	e.state.Policy.UpdatedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{Event: "remove_address", Address: rule, Decision: "updated"})
-	return e.saveLocked()
+		e.state.Policy.AllowedAddresses = kept
+		e.state.Policy.UpdatedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{Event: "remove_address", Address: rule, Decision: "updated"})
+		return e.saveLocked()
+	})
 }
 
 // CheckAddress verifies whether an address tag/text passes the allowed_addresses guardrail.
@@ -458,73 +483,76 @@ func (e *Engine) checkAddressLocked(tag, fullText string) error {
 
 // CreateChallenge validates preflight guardrails and issues a pending approval challenge for CLI / ACP confirmation.
 func (e *Engine) CreateChallenge(req ApprovalChallenge) (ApprovalChallenge, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	now := time.Now().UTC()
-	e.pruneExpiredLocked(now)
+	var created ApprovalChallenge
+	err := e.withMutationLock(func() error {
+		now := time.Now().UTC()
+		e.pruneExpiredLocked(now)
 
-	if e.state.Policy.LockAll {
-		e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, AmountINR: req.QuotedTotalINR, Decision: "denied", Reason: "firewall_locked"})
-		return ApprovalChallenge{}, &DeniedError{
-			Code:    "FIREWALL_LOCKED",
-			Message: "all live orders and paid bookings are locked; unlock in terminal with: mercat firewall unlock",
+		if e.state.Policy.LockAll {
+			e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, AmountINR: req.QuotedTotalINR, Decision: "denied", Reason: "firewall_locked"})
+			return &DeniedError{
+				Code:    "FIREWALL_LOCKED",
+				Message: "all live orders and paid bookings are locked; unlock in terminal with: mercat firewall unlock",
+			}
 		}
-	}
-	if e.isBlockedLocked(req.ProviderID) {
-		e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, Decision: "denied", Reason: "provider_blocked"})
-		return ApprovalChallenge{}, &DeniedError{
-			Code:    "PROVIDER_BLOCKED",
-			Message: fmt.Sprintf("provider %s is blocked by firewall", req.ProviderID),
+		if e.isBlockedLocked(req.ProviderID) {
+			e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, Decision: "denied", Reason: "provider_blocked"})
+			return &DeniedError{
+				Code:    "PROVIDER_BLOCKED",
+				Message: fmt.Sprintf("provider %s is blocked by firewall", req.ProviderID),
+			}
 		}
-	}
-	if req.Kind == "checkout" {
-		if err := e.checkAddressLocked(req.AddressTag, req.AddressText); err != nil {
-			e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, Address: req.AddressTag + " " + req.AddressText, Decision: "denied", Reason: err.Error()})
-			return ApprovalChallenge{}, err
+		if req.Kind == "checkout" {
+			if err := e.checkAddressLocked(req.AddressTag, req.AddressText); err != nil {
+				e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, Address: req.AddressTag + " " + req.AddressText, Decision: "denied", Reason: err.Error()})
+				return err
+			}
 		}
-	}
-	if e.state.Policy.MaxSpendINR > 0 && req.QuotedTotalINR > e.state.Policy.MaxSpendINR {
-		e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, AmountINR: req.QuotedTotalINR, Decision: "denied", Reason: "exceeds_max_spend"})
-		return ApprovalChallenge{}, &DeniedError{
-			Code:    "SPEND_CAP_EXCEEDED",
-			Message: fmt.Sprintf("quoted total ₹%.2f exceeds max spend cap ₹%.2f (adjust via terminal: mercat firewall cap %.0f)", req.QuotedTotalINR, e.state.Policy.MaxSpendINR, req.QuotedTotalINR),
+		if e.state.Policy.MaxSpendINR > 0 && req.QuotedTotalINR > e.state.Policy.MaxSpendINR {
+			e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, AmountINR: req.QuotedTotalINR, Decision: "denied", Reason: "exceeds_max_spend"})
+			return &DeniedError{
+				Code:    "SPEND_CAP_EXCEEDED",
+				Message: fmt.Sprintf("quoted total ₹%.2f exceeds max spend cap ₹%.2f (adjust via terminal: mercat firewall cap %.0f)", req.QuotedTotalINR, e.state.Policy.MaxSpendINR, req.QuotedTotalINR),
+			}
 		}
-	}
 
-	ttl := time.Duration(e.state.Policy.TokenTTLSeconds) * time.Second
-	if ttl <= 0 {
-		ttl = 3 * time.Minute
-	}
-	ch := ApprovalChallenge{
-		ID:                 "ch_" + randomHex(6),
-		Kind:               req.Kind,
-		ProviderID:         req.ProviderID,
-		VendorName:         req.VendorName,
-		CartID:             req.CartID,
-		CartDigest:         req.CartDigest,
-		QuotedTotalINR:     req.QuotedTotalINR,
-		CancellationFeeINR: req.CancellationFeeINR,
-		AddressTag:         req.AddressTag,
-		AddressText:        req.AddressText,
-		Summary:            req.Summary,
-		Status:             "pending",
-		CreatedAt:          now,
-		ExpiresAt:          now.Add(ttl),
-	}
-	e.state.Challenges[ch.ID] = &ch
-	e.appendAuditLocked(AuditEntry{
-		Event:      "approval_requested",
-		ProviderID: ch.ProviderID,
-		AmountINR:  ch.QuotedTotalINR,
-		Address:    strings.TrimSpace(ch.AddressTag + " " + ch.AddressText),
-		Decision:   "challenge_created",
-		Reason:     ch.ID,
+		ttl := time.Duration(e.state.Policy.TokenTTLSeconds) * time.Second
+		if ttl <= 0 {
+			ttl = 3 * time.Minute
+		}
+		ch := ApprovalChallenge{
+			ID:                 "ch_" + randomHex(6),
+			Kind:               req.Kind,
+			ProviderID:         req.ProviderID,
+			VendorName:         req.VendorName,
+			CartID:             req.CartID,
+			CartDigest:         req.CartDigest,
+			QuotedTotalINR:     req.QuotedTotalINR,
+			CancellationFeeINR: req.CancellationFeeINR,
+			AddressID:          strings.TrimSpace(req.AddressID),
+			AddressTag:         req.AddressTag,
+			AddressText:        req.AddressText,
+			Summary:            req.Summary,
+			Status:             "pending",
+			CreatedAt:          now,
+			ExpiresAt:          now.Add(ttl),
+		}
+		e.state.Challenges[ch.ID] = &ch
+		e.appendAuditLocked(AuditEntry{
+			Event:      "approval_requested",
+			ProviderID: ch.ProviderID,
+			AmountINR:  ch.QuotedTotalINR,
+			Address:    strings.TrimSpace(ch.AddressTag + " " + ch.AddressText),
+			Decision:   "challenge_created",
+			Reason:     ch.ID,
+		})
+		if err := e.saveLocked(); err != nil {
+			return err
+		}
+		created = ch
+		return nil
 	})
-	if err := e.saveLocked(); err != nil {
-		return ApprovalChallenge{}, err
-	}
-	return ch, nil
+	return created, err
 }
 
 // ListPendingChallenges returns active unapproved challenges sorted deterministically by creation time.
@@ -551,31 +579,30 @@ func (e *Engine) ListPendingChallenges() []ApprovalChallenge {
 
 // RejectChallenge explicitly rejects a pending approval challenge (CLI/ACP-only).
 func (e *Engine) RejectChallenge(challengeID, rejectedBy string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	now := time.Now().UTC()
-	e.pruneExpiredLocked(now)
+	return e.withMutationLock(func() error {
+		now := time.Now().UTC()
+		e.pruneExpiredLocked(now)
 
-	ch, ok := e.state.Challenges[strings.TrimSpace(challengeID)]
-	if !ok {
-		return fmt.Errorf("no challenge found for %q", challengeID)
-	}
-	if ch.Status != "pending" {
-		return fmt.Errorf("challenge %s is already %s", ch.ID, ch.Status)
-	}
-	if rejectedBy == "" {
-		rejectedBy = "cli"
-	}
-	ch.Status = "rejected"
-	e.appendAuditLocked(AuditEntry{
-		Event:      "challenge_rejected",
-		ProviderID: ch.ProviderID,
-		AmountINR:  ch.QuotedTotalINR,
-		Decision:   "rejected",
-		Reason:     ch.ID + " via " + rejectedBy,
+		ch, ok := e.state.Challenges[strings.TrimSpace(challengeID)]
+		if !ok {
+			return fmt.Errorf("no challenge found for %q", challengeID)
+		}
+		if ch.Status != "pending" {
+			return fmt.Errorf("challenge %s is already %s", ch.ID, ch.Status)
+		}
+		if rejectedBy == "" {
+			rejectedBy = "cli"
+		}
+		ch.Status = "rejected"
+		e.appendAuditLocked(AuditEntry{
+			Event:      "challenge_rejected",
+			ProviderID: ch.ProviderID,
+			AmountINR:  ch.QuotedTotalINR,
+			Decision:   "rejected",
+			Reason:     ch.ID + " via " + rejectedBy,
+		})
+		return e.saveLocked()
 	})
-	return e.saveLocked()
 }
 
 // RevokeToken invalidates an active unused confirmation token so it cannot be redeemed (CLI/ACP-only).
@@ -584,96 +611,103 @@ func (e *Engine) RevokeToken(tokenStr, revokedBy string) error {
 	if tKey == "" {
 		return errors.New("token is required")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	_, tok, ok := e.findTokenLocked(tKey)
-	if !ok {
-		return fmt.Errorf("no confirmation token found")
-	}
-	if tok.Used {
-		return errors.New("confirmation token is already consumed or revoked")
-	}
-	if revokedBy == "" {
-		revokedBy = "cli"
-	}
-	tok.Used = true
-	tok.Revoked = true
-	tok.UsedAt = time.Now().UTC()
-	e.appendAuditLocked(AuditEntry{
-		Event:      "token_revoked",
-		ProviderID: tok.ProviderID,
-		AmountINR:  tok.MaxAmountINR,
-		Decision:   "revoked",
-		Reason:     "via " + revokedBy,
+	return e.withMutationLock(func() error {
+		_, tok, ok := e.findTokenLocked(tKey)
+		if !ok {
+			return fmt.Errorf("no confirmation token found")
+		}
+		if tok.Used {
+			return errors.New("confirmation token is already consumed or revoked")
+		}
+		if revokedBy == "" {
+			revokedBy = "cli"
+		}
+		tok.Used = true
+		tok.Revoked = true
+		tok.UsedAt = time.Now().UTC()
+		e.appendAuditLocked(AuditEntry{
+			Event:      "token_revoked",
+			ProviderID: tok.ProviderID,
+			AmountINR:  tok.MaxAmountINR,
+			Decision:   "revoked",
+			Reason:     "via " + revokedBy,
+		})
+		return e.saveLocked()
 	})
-	return e.saveLocked()
 }
 
 // ApproveChallenge approves a pending challenge and mints a short-lived single-use confirmation token (CLI/ACP-only).
 func (e *Engine) ApproveChallenge(challengeID string, maxAmountOverride float64, issuedBy string, ttl time.Duration) (ConfirmationToken, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	now := time.Now().UTC()
-	e.pruneExpiredLocked(now)
+	var minted ConfirmationToken
+	err := e.withMutationLock(func() error {
+		now := time.Now().UTC()
+		e.pruneExpiredLocked(now)
 
-	if e.state.Policy.LockAll {
-		return ConfirmationToken{}, &DeniedError{
-			Code:    "FIREWALL_LOCKED",
-			Message: "firewall is locked; run `mercat firewall unlock` before approving challenges",
+		if e.state.Policy.LockAll {
+			return &DeniedError{
+				Code:    "FIREWALL_LOCKED",
+				Message: "firewall is locked; run `mercat firewall unlock` before approving challenges",
+			}
 		}
-	}
 
-	ch, ok := e.state.Challenges[strings.TrimSpace(challengeID)]
-	if !ok {
-		return ConfirmationToken{}, fmt.Errorf("no challenge found for %q", challengeID)
-	}
-	if ch.Status != "pending" || now.After(ch.ExpiresAt) {
-		return ConfirmationToken{}, fmt.Errorf("challenge %s is %s", ch.ID, ch.Status)
-	}
-	capAmt := ch.QuotedTotalINR
-	if maxAmountOverride > 0 {
-		capAmt = maxAmountOverride
-	}
-	if e.state.Policy.MaxSpendINR > 0 && capAmt > e.state.Policy.MaxSpendINR {
-		return ConfirmationToken{}, fmt.Errorf("approval cap ₹%.2f exceeds policy max_spend_inr ₹%.2f", capAmt, e.state.Policy.MaxSpendINR)
-	}
-	if ttl <= 0 {
-		ttl = time.Duration(e.state.Policy.TokenTTLSeconds) * time.Second
-	}
-	if ttl <= 0 {
-		ttl = 3 * time.Minute
-	}
-	if issuedBy == "" {
-		issuedBy = "cli"
-	}
+		ch, ok := e.state.Challenges[strings.TrimSpace(challengeID)]
+		if !ok {
+			return fmt.Errorf("no challenge found for %q", challengeID)
+		}
+		if ch.Status != "pending" || now.After(ch.ExpiresAt) {
+			return fmt.Errorf("challenge %s is %s", ch.ID, ch.Status)
+		}
+		if maxAmountOverride < 0 {
+			return errors.New("approval cap cannot be negative")
+		}
+		capAmt := ch.QuotedTotalINR
+		if maxAmountOverride > 0 {
+			capAmt = maxAmountOverride
+		}
+		if capAmt < 0 {
+			return errors.New("approval cap cannot be negative")
+		}
+		if e.state.Policy.MaxSpendINR > 0 && capAmt > e.state.Policy.MaxSpendINR {
+			return fmt.Errorf("approval cap ₹%.2f exceeds policy max_spend_inr ₹%.2f", capAmt, e.state.Policy.MaxSpendINR)
+		}
+		if ttl <= 0 {
+			ttl = time.Duration(e.state.Policy.TokenTTLSeconds) * time.Second
+		}
+		if ttl <= 0 {
+			ttl = 3 * time.Minute
+		}
+		if issuedBy == "" {
+			issuedBy = "cli"
+		}
 
-	tok := ConfirmationToken{
-		Token:        "mconf_" + randomHex(12),
-		ChallengeID:  ch.ID,
-		Kind:         ch.Kind,
-		ProviderID:   ch.ProviderID,
-		CartDigest:   ch.CartDigest,
-		MaxAmountINR: capAmt,
-		AddressBound: strings.TrimSpace(ch.AddressTag + " " + ch.AddressText),
-		IssuedBy:     issuedBy,
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(ttl),
-	}
-	ch.Status = "approved"
-	e.state.Tokens[tok.Token] = &tok
-	e.appendAuditLocked(AuditEntry{
-		Event:      "challenge_approved",
-		ProviderID: tok.ProviderID,
-		AmountINR:  tok.MaxAmountINR,
-		Decision:   "token_minted",
-		Reason:     ch.ID + " via " + issuedBy,
+		tok := ConfirmationToken{
+			Token:        "mconf_" + randomHex(12),
+			ChallengeID:  ch.ID,
+			Kind:         ch.Kind,
+			ProviderID:   ch.ProviderID,
+			CartDigest:   ch.CartDigest,
+			MaxAmountINR: capAmt,
+			AddressBound: strings.TrimSpace(ch.AddressTag + " " + ch.AddressText),
+			IssuedBy:     issuedBy,
+			CreatedAt:    now,
+			ExpiresAt:    now.Add(ttl),
+		}
+		ch.Status = "approved"
+		e.state.Tokens[tok.Token] = &tok
+		e.appendAuditLocked(AuditEntry{
+			Event:      "challenge_approved",
+			ProviderID: tok.ProviderID,
+			AmountINR:  tok.MaxAmountINR,
+			Decision:   "token_minted",
+			Reason:     ch.ID + " via " + issuedBy,
+		})
+		if err := e.saveLocked(); err != nil {
+			return err
+		}
+		minted = tok
+		return nil
 	})
-	if err := e.saveLocked(); err != nil {
-		return ConfirmationToken{}, err
-	}
-	return tok, nil
+	return minted, err
 }
 
 // MintToken mints a short-lived single-use confirmation token directly from terminal CLI for a provider.
@@ -687,47 +721,52 @@ func (e *Engine) MintToken(providerID, kind string, maxAmountINR float64, addres
 	if kind == "checkout" && maxAmountINR <= 0 {
 		return ConfirmationToken{}, errors.New("max_amount_inr must be positive for checkout tokens")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	now := time.Now().UTC()
-	if e.state.Policy.LockAll {
-		return ConfirmationToken{}, &DeniedError{
-			Code:    "FIREWALL_LOCKED",
-			Message: "firewall is locked; run `mercat firewall unlock` before minting tokens",
+	if maxAmountINR < 0 {
+		return ConfirmationToken{}, errors.New("max_amount_inr cannot be negative")
+	}
+	var minted ConfirmationToken
+	err := e.withMutationLock(func() error {
+		now := time.Now().UTC()
+		if e.state.Policy.LockAll {
+			return &DeniedError{
+				Code:    "FIREWALL_LOCKED",
+				Message: "firewall is locked; run `mercat firewall unlock` before minting tokens",
+			}
 		}
-	}
-	if e.state.Policy.MaxSpendINR > 0 && maxAmountINR > e.state.Policy.MaxSpendINR {
-		return ConfirmationToken{}, fmt.Errorf("requested cap ₹%.2f exceeds policy max_spend_inr ₹%.2f", maxAmountINR, e.state.Policy.MaxSpendINR)
-	}
-	if ttl <= 0 {
-		ttl = time.Duration(e.state.Policy.TokenTTLSeconds) * time.Second
-	}
-	if ttl <= 0 {
-		ttl = 3 * time.Minute
-	}
-	tok := ConfirmationToken{
-		Token:        "mconf_" + randomHex(12),
-		Kind:         kind,
-		ProviderID:   providerID,
-		MaxAmountINR: maxAmountINR,
-		AddressBound: strings.TrimSpace(addressBound),
-		IssuedBy:     "cli",
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(ttl),
-	}
-	e.state.Tokens[tok.Token] = &tok
-	e.appendAuditLocked(AuditEntry{
-		Event:      "manual_token_minted",
-		ProviderID: providerID,
-		AmountINR:  maxAmountINR,
-		Address:    strings.TrimSpace(addressBound),
-		Decision:   "token_minted",
+		if e.state.Policy.MaxSpendINR > 0 && maxAmountINR > e.state.Policy.MaxSpendINR {
+			return fmt.Errorf("requested cap ₹%.2f exceeds policy max_spend_inr ₹%.2f", maxAmountINR, e.state.Policy.MaxSpendINR)
+		}
+		if ttl <= 0 {
+			ttl = time.Duration(e.state.Policy.TokenTTLSeconds) * time.Second
+		}
+		if ttl <= 0 {
+			ttl = 3 * time.Minute
+		}
+		tok := ConfirmationToken{
+			Token:        "mconf_" + randomHex(12),
+			Kind:         kind,
+			ProviderID:   providerID,
+			MaxAmountINR: maxAmountINR,
+			AddressBound: strings.TrimSpace(addressBound),
+			IssuedBy:     "cli",
+			CreatedAt:    now,
+			ExpiresAt:    now.Add(ttl),
+		}
+		e.state.Tokens[tok.Token] = &tok
+		e.appendAuditLocked(AuditEntry{
+			Event:      "manual_token_minted",
+			ProviderID: providerID,
+			AmountINR:  maxAmountINR,
+			Address:    strings.TrimSpace(addressBound),
+			Decision:   "token_minted",
+		})
+		if err := e.saveLocked(); err != nil {
+			return err
+		}
+		minted = tok
+		return nil
 	})
-	if err := e.saveLocked(); err != nil {
-		return ConfirmationToken{}, err
-	}
-	return tok, nil
+	return minted, err
 }
 
 // AuthorizeAndConsume validates every firewall invariant and atomically consumes the single-use confirmation token.
@@ -735,103 +774,103 @@ func (e *Engine) AuthorizeAndConsume(kind, providerID, tokenStr string, quotedTo
 	return e.AuthorizeAndConsumeWithDigest(kind, providerID, tokenStr, quotedTotalINR, addrTag, addrText, "")
 }
 
-// AuthorizeAndConsumeWithDigest validates policy, address, spend cap, single-use token, and optional SHA-256 cart digest.
+// AuthorizeAndConsumeWithDigest validates policy, address, spend cap, single-use token, and optional SHA-256 cart/booking digest.
 func (e *Engine) AuthorizeAndConsumeWithDigest(kind, providerID, tokenStr string, quotedTotalINR float64, addrTag, addrText, cartDigest string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.syncFromDiskLocked(true)
-	now := time.Now().UTC()
-	e.pruneExpiredLocked(now)
+	return e.withMutationLock(func() error {
+		now := time.Now().UTC()
+		e.pruneExpiredLocked(now)
 
-	deny := func(code, msg string) error {
+		deny := func(code, msg string) error {
+			e.appendAuditLocked(AuditEntry{
+				Event:      kind + "_execute",
+				ProviderID: providerID,
+				AmountINR:  quotedTotalINR,
+				Address:    strings.TrimSpace(addrTag + " " + addrText),
+				Decision:   "denied:" + code,
+				Reason:     msg,
+			})
+			_ = e.saveLocked()
+			return &DeniedError{Code: code, Message: msg}
+		}
+
+		if e.state.Policy.LockAll {
+			return deny("FIREWALL_LOCKED", "live orders and paid bookings are locked; unlock via terminal: mercat firewall unlock")
+		}
+		if e.isBlockedLocked(providerID) {
+			return deny("PROVIDER_BLOCKED", fmt.Sprintf("provider %s is blocked by firewall", providerID))
+		}
+		if kind == "checkout" {
+			if err := e.checkAddressLocked(addrTag, addrText); err != nil {
+				var de *DeniedError
+				if errors.As(err, &de) {
+					return deny(de.Code, de.Message)
+				}
+				return deny("ADDRESS_DENIED", err.Error())
+			}
+		}
+		if e.state.Policy.MaxSpendINR > 0 && quotedTotalINR > e.state.Policy.MaxSpendINR {
+			return deny("SPEND_CAP_EXCEEDED", fmt.Sprintf("total ₹%.2f exceeds policy max spend cap ₹%.2f", quotedTotalINR, e.state.Policy.MaxSpendINR))
+		}
+
+		if e.state.Policy.RequireHumanToken {
+			tKey := strings.TrimSpace(tokenStr)
+			if tKey == "" {
+				return deny("CONFIRMATION_REQUIRED", "missing confirmation_token; call preview first and approve via terminal (`mercat firewall approve`) or AiRA ACP card")
+			}
+			_, tok, ok := e.findTokenLocked(tKey)
+			if !ok {
+				return deny("INVALID_TOKEN", "confirmation_token is invalid or unrecognized")
+			}
+			if tok.Revoked {
+				return deny("TOKEN_REVOKED", "confirmation_token was explicitly revoked")
+			}
+			if tok.Used {
+				return deny("TOKEN_REPLAY", "confirmation_token was already used (single-use enforced)")
+			}
+			if now.After(tok.ExpiresAt) {
+				return deny("TOKEN_EXPIRED", "confirmation_token expired; request a new preview and re-approve")
+			}
+			if !strings.EqualFold(tok.ProviderID, providerID) {
+				return deny("PROVIDER_MISMATCH", fmt.Sprintf("confirmation_token is scoped to %s, not %s", tok.ProviderID, providerID))
+			}
+			if tok.Kind != "" && tok.Kind != kind {
+				return deny("KIND_MISMATCH", fmt.Sprintf("confirmation_token is scoped to %s, not %s", tok.Kind, kind))
+			}
+			// Always enforce approved amount cap, including ₹0 caps for zero-fee dine-in approvals.
+			if quotedTotalINR > tok.MaxAmountINR {
+				return deny("TOKEN_AMOUNT_EXCEEDED", fmt.Sprintf("bill ₹%.2f exceeds approved token cap ₹%.2f", quotedTotalINR, tok.MaxAmountINR))
+			}
+			if bound := strings.ToLower(strings.TrimSpace(tok.AddressBound)); bound != "" && kind == "checkout" {
+				combined := strings.ToLower(strings.TrimSpace(addrTag + " " + addrText))
+				if combined == "" || !strings.Contains(combined, bound) {
+					return deny("ADDRESS_MISMATCH", fmt.Sprintf("delivery address %q does not match token-bound address %q", combined, tok.AddressBound))
+				}
+			}
+			if tok.CartDigest != "" {
+				if strings.TrimSpace(cartDigest) == "" || subtle.ConstantTimeCompare([]byte(tok.CartDigest), []byte(strings.TrimSpace(cartDigest))) != 1 {
+					return deny("CART_MODIFIED", "cart items, total, or delivery address changed after preview; run action='preview' again and re-approve")
+				}
+			}
+
+			// Single-use atomic burn before returning approval!
+			tok.Used = true
+			tok.UsedAt = now
+			if tok.ChallengeID != "" {
+				if ch, ok := e.state.Challenges[tok.ChallengeID]; ok {
+					ch.Status = "consumed"
+				}
+			}
+		}
+
 		e.appendAuditLocked(AuditEntry{
 			Event:      kind + "_execute",
 			ProviderID: providerID,
 			AmountINR:  quotedTotalINR,
 			Address:    strings.TrimSpace(addrTag + " " + addrText),
-			Decision:   "denied:" + code,
-			Reason:     msg,
+			Decision:   "allowed",
 		})
-		_ = e.saveLocked()
-		return &DeniedError{Code: code, Message: msg}
-	}
-
-	if e.state.Policy.LockAll {
-		return deny("FIREWALL_LOCKED", "live orders and paid bookings are locked; unlock via terminal: mercat firewall unlock")
-	}
-	if e.isBlockedLocked(providerID) {
-		return deny("PROVIDER_BLOCKED", fmt.Sprintf("provider %s is blocked by firewall", providerID))
-	}
-	if kind == "checkout" {
-		if err := e.checkAddressLocked(addrTag, addrText); err != nil {
-			var de *DeniedError
-			if errors.As(err, &de) {
-				return deny(de.Code, de.Message)
-			}
-			return deny("ADDRESS_DENIED", err.Error())
-		}
-	}
-	if e.state.Policy.MaxSpendINR > 0 && quotedTotalINR > e.state.Policy.MaxSpendINR {
-		return deny("SPEND_CAP_EXCEEDED", fmt.Sprintf("total ₹%.2f exceeds policy max spend cap ₹%.2f", quotedTotalINR, e.state.Policy.MaxSpendINR))
-	}
-
-	if e.state.Policy.RequireHumanToken {
-		tKey := strings.TrimSpace(tokenStr)
-		if tKey == "" {
-			return deny("CONFIRMATION_REQUIRED", "missing confirmation_token; call preview first and approve via terminal (`mercat firewall approve`) or AiRA ACP card")
-		}
-		_, tok, ok := e.findTokenLocked(tKey)
-		if !ok {
-			return deny("INVALID_TOKEN", "confirmation_token is invalid or unrecognized")
-		}
-		if tok.Revoked {
-			return deny("TOKEN_REVOKED", "confirmation_token was explicitly revoked")
-		}
-		if tok.Used {
-			return deny("TOKEN_REPLAY", "confirmation_token was already used (single-use enforced)")
-		}
-		if now.After(tok.ExpiresAt) {
-			return deny("TOKEN_EXPIRED", "confirmation_token expired; request a new preview and re-approve")
-		}
-		if !strings.EqualFold(tok.ProviderID, providerID) {
-			return deny("PROVIDER_MISMATCH", fmt.Sprintf("confirmation_token is scoped to %s, not %s", tok.ProviderID, providerID))
-		}
-		if tok.Kind != "" && tok.Kind != kind {
-			return deny("KIND_MISMATCH", fmt.Sprintf("confirmation_token is scoped to %s, not %s", tok.Kind, kind))
-		}
-		if tok.MaxAmountINR > 0 && quotedTotalINR > tok.MaxAmountINR {
-			return deny("TOKEN_AMOUNT_EXCEEDED", fmt.Sprintf("bill ₹%.2f exceeds approved token cap ₹%.2f", quotedTotalINR, tok.MaxAmountINR))
-		}
-		if bound := strings.ToLower(strings.TrimSpace(tok.AddressBound)); bound != "" && kind == "checkout" {
-			combined := strings.ToLower(strings.TrimSpace(addrTag + " " + addrText))
-			if combined == "" || !strings.Contains(combined, bound) {
-				return deny("ADDRESS_MISMATCH", fmt.Sprintf("delivery address %q does not match token-bound address %q", combined, tok.AddressBound))
-			}
-		}
-		if tok.CartDigest != "" {
-			if strings.TrimSpace(cartDigest) == "" || subtle.ConstantTimeCompare([]byte(tok.CartDigest), []byte(strings.TrimSpace(cartDigest))) != 1 {
-				return deny("CART_MODIFIED", "cart items, total, or delivery address changed after preview; run action='preview' again and re-approve")
-			}
-		}
-
-		// Single-use atomic burn before returning approval!
-		tok.Used = true
-		tok.UsedAt = now
-		if tok.ChallengeID != "" {
-			if ch, ok := e.state.Challenges[tok.ChallengeID]; ok {
-				ch.Status = "consumed"
-			}
-		}
-	}
-
-	e.appendAuditLocked(AuditEntry{
-		Event:      kind + "_execute",
-		ProviderID: providerID,
-		AmountINR:  quotedTotalINR,
-		Address:    strings.TrimSpace(addrTag + " " + addrText),
-		Decision:   "allowed",
+		return e.saveLocked()
 	})
-	return e.saveLocked()
 }
 
 // ActiveTokenCount returns the number of unexpired unused confirmation tokens.
