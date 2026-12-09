@@ -17,28 +17,29 @@ try {
     $ZipPath = Join-Path $TmpDir $ZipName
     try {
         Invoke-WebRequest -Uri $ReleaseUrl -OutFile $ZipPath -UseBasicParsing
+        $ChecksumsPath = Join-Path $TmpDir "checksums.txt"
         try {
-            $ChecksumsPath = Join-Path $TmpDir "checksums.txt"
             Invoke-WebRequest -Uri $ChecksumsUrl -OutFile $ChecksumsPath -UseBasicParsing
-            $MatchLine = Get-Content $ChecksumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($ZipName))$" } | Select-Object -First 1
-            if ($MatchLine) {
-                $ExpectedHash = ($MatchLine -split "\s+")[0].ToLowerInvariant()
-                $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($ActualHash -ne $ExpectedHash) {
-                    throw "SHA-256 checksum mismatch for $ZipName (expected $ExpectedHash, got $ActualHash)."
-                }
-            }
         } catch {
-            if ($_.Exception.Message -like "*checksum mismatch*") { throw }
+            throw "SHA-256 checksum verification failed: unable to download $ChecksumsUrl."
+        }
+        $MatchLine = Get-Content $ChecksumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($ZipName))$" } | Select-Object -First 1
+        if (-not $MatchLine) {
+            throw "SHA-256 checksum verification failed: missing entry for $ZipName in checksums.txt."
+        }
+        $ExpectedHash = ($MatchLine -split "\s+")[0].ToLowerInvariant()
+        $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 checksum verification failed: mismatch for $ZipName (expected $ExpectedHash, got $ActualHash)."
         }
         Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
         $ExeSrc = Join-Path $TmpDir "mercat.exe"
         if (Test-Path $ExeSrc) {
             Copy-Item -Path $ExeSrc -Destination (Join-Path $InstallDir "mercat.exe") -Force
-            Write-Host "Installed prebuilt binary: $(Join-Path $InstallDir 'mercat.exe')"
+            Write-Host "Installed prebuilt binary (SHA-256 verified): $(Join-Path $InstallDir 'mercat.exe')"
         }
     } catch {
-        if ($_.Exception.Message -like "*checksum mismatch*") { throw }
+        if ($_.Exception.Message -like "*SHA-256 checksum*") { throw }
         if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
             throw "Failed to download prebuilt binary ($ReleaseUrl) and 'go' is not installed."
         }
