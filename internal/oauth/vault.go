@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/airalabs-hq/mercat/internal/filelock"
 )
 
 // TokenRecord stores an OAuth 2.1 access/refresh token pair for a provider or shared issuer.
@@ -61,6 +63,7 @@ type Vault struct {
 	mu          sync.Mutex
 	dir         string
 	encPath     string
+	lockPath    string
 	keyPath     string
 	key         [32]byte
 	lastInfo    os.FileInfo
@@ -78,9 +81,10 @@ func OpenVault(dataDir string) (*Vault, error) {
 		return nil, fmt.Errorf("create vault dir: %w", err)
 	}
 	v := &Vault{
-		dir:     dataDir,
-		encPath: filepath.Join(dataDir, "vault.json.enc"),
-		keyPath: filepath.Join(dataDir, ".vault.key"),
+		dir:      dataDir,
+		encPath:  filepath.Join(dataDir, "vault.json.enc"),
+		lockPath: filepath.Join(dataDir, "vault.lock"),
+		keyPath:  filepath.Join(dataDir, ".vault.key"),
 		data: vaultPayload{
 			Version: 1,
 			Tokens:  make(map[string]TokenRecord),
@@ -232,50 +236,77 @@ func (v *Vault) GetToken(providerID, issuer string) (TokenRecord, bool) {
 	return TokenRecord{}, false
 }
 
-// SaveToken persists an OAuth token record into the encrypted vault.
+// SaveToken persists an OAuth token record into the encrypted vault under a cross-process file lock.
 func (v *Vault) SaveToken(rec TokenRecord) error {
 	if strings.TrimSpace(rec.ProviderID) == "" {
 		return errors.New("oauth vault: empty provider_id")
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.syncFromDiskLocked(true)
-	rec.UpdatedAt = time.Now().UTC()
-	v.data.Tokens[rec.ProviderID] = rec
-	// Keep sibling entries sharing the same issuer synchronized when tokens refresh.
-	if normIss := normalizeURL(rec.Issuer); normIss != "" {
-		for k, existing := range v.data.Tokens {
-			if k != rec.ProviderID && normalizeURL(existing.Issuer) == normIss {
-				existing.AccessToken = rec.AccessToken
-				if rec.RefreshToken != "" {
-					existing.RefreshToken = rec.RefreshToken
-				}
-				existing.ExpiresAt = rec.ExpiresAt
-				existing.UpdatedAt = rec.UpdatedAt
-				v.data.Tokens[k] = existing
-			}
-		}
-	}
-	return v.saveLocked()
-}
-
-// DeleteToken removes tokens for a provider (and optionally shared issuer).
-func (v *Vault) DeleteToken(providerID string, includeIssuer bool) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.syncFromDiskLocked(true)
-	rec, ok := v.data.Tokens[providerID]
-	delete(v.data.Tokens, providerID)
-	if ok && includeIssuer {
+	return filelock.WithLock(v.lockPath, func() error {
+		v.syncFromDiskLocked(true)
+		rec.UpdatedAt = time.Now().UTC()
+		v.data.Tokens[rec.ProviderID] = rec
+		// Keep sibling entries sharing the same issuer synchronized (including ClientID/Secret/Resource).
 		if normIss := normalizeURL(rec.Issuer); normIss != "" {
 			for k, existing := range v.data.Tokens {
-				if normalizeURL(existing.Issuer) == normIss {
+				if k != rec.ProviderID && normalizeURL(existing.Issuer) == normIss {
+					existing.AccessToken = rec.AccessToken
+					if rec.RefreshToken != "" {
+						existing.RefreshToken = rec.RefreshToken
+					}
+					if rec.ClientID != "" {
+						existing.ClientID = rec.ClientID
+					}
+					if rec.ClientSecret != "" {
+						existing.ClientSecret = rec.ClientSecret
+					}
+					if rec.Resource != "" {
+						existing.Resource = rec.Resource
+					}
+					existing.ExpiresAt = rec.ExpiresAt
+					existing.UpdatedAt = rec.UpdatedAt
+					v.data.Tokens[k] = existing
+				}
+			}
+		}
+		return v.saveLocked()
+	})
+}
+
+// DeleteToken removes tokens for a provider (and optionally any tokens sharing its issuer).
+func (v *Vault) DeleteToken(providerID string, includeIssuer bool) error {
+	return v.DeleteProviderTokens(providerID, "", "", includeIssuer)
+}
+
+// DeleteProviderTokens removes tokens matching providerID, optional explicit issuer, or optional provider prefix.
+func (v *Vault) DeleteProviderTokens(providerID, explicitIssuer, prefix string, includeIssuer bool) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return filelock.WithLock(v.lockPath, func() error {
+		v.syncFromDiskLocked(true)
+		rec, ok := v.data.Tokens[providerID]
+		delete(v.data.Tokens, providerID)
+		targetIssuer := normalizeURL(explicitIssuer)
+		if targetIssuer == "" && ok && includeIssuer {
+			targetIssuer = normalizeURL(rec.Issuer)
+		}
+		if includeIssuer && targetIssuer != "" {
+			for k, existing := range v.data.Tokens {
+				if normalizeURL(existing.Issuer) == targetIssuer {
 					delete(v.data.Tokens, k)
 				}
 			}
 		}
-	}
-	return v.saveLocked()
+		if prefix != "" {
+			for k := range v.data.Tokens {
+				if strings.HasPrefix(strings.ToLower(k), strings.ToLower(prefix)) {
+					delete(v.data.Tokens, k)
+				}
+			}
+		}
+		return v.saveLocked()
+	})
 }
 
 // GetClient retrieves a cached RFC 7591 client registration for an issuer.
@@ -295,10 +326,12 @@ func (v *Vault) SaveClient(reg ClientRegistration) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.syncFromDiskLocked(true)
-	reg.RegisteredAt = time.Now().UTC()
-	v.data.Clients[key] = reg
-	return v.saveLocked()
+	return filelock.WithLock(v.lockPath, func() error {
+		v.syncFromDiskLocked(true)
+		reg.RegisteredAt = time.Now().UTC()
+		v.data.Clients[key] = reg
+		return v.saveLocked()
+	})
 }
 
 // TokenSummary is a safe, redacted view of stored credentials (never exposes token secrets).
