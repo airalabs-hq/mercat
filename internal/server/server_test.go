@@ -28,8 +28,11 @@ type mockUpstream struct {
 	bookedTables int
 	cartTotal    float64
 	cartItemName string
+	cartAddrID   string
 	cartAddrTag  string
 	cartAddrText string
+	omitCartAddr bool
+	emptyCart    bool
 }
 
 func startMockUpstreamMCP(t testing.TB, provider string, basePrice float64, delFee float64, eta int, st *mockUpstream) *httptest.Server {
@@ -92,18 +95,34 @@ func startMockUpstreamMCP(t testing.TB, provider string, basePrice float64, delF
 		if itemName == "" {
 			itemName = "Boneless Chicken Biryani"
 		}
+		addrID := st.cartAddrID
 		addrTag := st.cartAddrTag
-		if addrTag == "" {
-			addrTag = "Home"
-		}
 		addrText := st.cartAddrText
-		if addrText == "" {
-			addrText = "Indiranagar, Bengaluru"
+		if !st.omitCartAddr {
+			if addrTag == "" {
+				addrTag = "Home"
+			}
+			if addrText == "" {
+				addrText = "Indiranagar, Bengaluru"
+			}
 		}
+		emptyCart := st.emptyCart
 		st.mu.Unlock()
+		if emptyCart {
+			raw, _ := json.Marshal(map[string]any{
+				"cart_id":      "cart_" + provider,
+				"address_id":   addrID,
+				"address_tag":  addrTag,
+				"address_text": addrText,
+				"total_inr":    0,
+				"items":        []map[string]any{},
+			})
+			return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(raw)}}}, nil
+		}
 		raw, _ := json.Marshal(map[string]any{
 			"cart_id":           "cart_" + provider,
 			"restaurant_name":   "Meghana Foods",
+			"address_id":        addrID,
 			"address_tag":       addrTag,
 			"address_text":      addrText,
 			"item_total_inr":    basePrice,
@@ -143,8 +162,10 @@ func startMockUpstreamMCP(t testing.TB, provider string, basePrice float64, delF
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		raw, _ := json.Marshal(map[string]any{
 			"slots": []map[string]any{
-				{"slot_id": "sl_paid", "venue_id": "v1", "venue_name": "Toit Brewpub", "date": "2026-12-08", "time": "20:00", "discount_label": "Flat 20% off", "cover_charge_inr": 500, "cancellation_fee_inr": 250},
+				// Put free 17:30 slot BEFORE paid 20:00 slot to catch slot_id+time mismatch bypasses.
 				{"slot_id": "sl_free", "venue_id": "v1", "venue_name": "Toit Brewpub", "date": "2026-12-08", "time": "17:30", "discount_label": "10% off", "cover_charge_inr": 0, "cancellation_fee_inr": 0},
+				{"slot_id": "sl_20_free", "venue_id": "v1", "venue_name": "Toit Brewpub", "date": "2026-12-08", "time": "20:00", "discount_label": "Standard", "cover_charge_inr": 0, "cancellation_fee_inr": 0},
+				{"slot_id": "sl_paid", "venue_id": "v1", "venue_name": "Toit Brewpub", "date": "2026-12-08", "time": "20:00", "discount_label": "Flat 20% off", "cover_charge_inr": 500, "cancellation_fee_inr": 250},
 			},
 		})
 		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(raw)}}}, nil
@@ -499,6 +520,132 @@ func TestAdversarialCheckoutSpoofCartTamperFailClosedDineinAndACPReject(t *testi
 	_ = respCSRF.Body.Close()
 	if respCSRF.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden on cross-origin ACP POST, got %d", respCSRF.StatusCode)
+	}
+
+	// 6a. Preview-time address_id spoofing MUST fail closed when AllowedAddresses is active and live cart omits address_id.
+	stSwiggy.mu.Lock()
+	stSwiggy.cartItemName = "Boneless Chicken Biryani"
+	stSwiggy.cartAddrID = ""
+	stSwiggy.mu.Unlock()
+	spoofIDRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_checkout", map[string]any{
+		"provider": "swiggy_food", "action": "preview", "address_id": "addr_attacker_999",
+	})
+	if err != nil || !spoofIDRes.IsError || !strings.Contains(extractText(spoofIDRes), "ADDRESS_SPOOF_BLOCKED") {
+		t.Fatalf("expected ADDRESS_SPOOF_BLOCKED for unconfirmed address_id under allowlist, got err=%v body=%s", err, extractText(spoofIDRes))
+	}
+
+	// 6b. When live cart has address_id="addr_home_1", spoofed preview address_id fails, matching preview displays AddressID,
+	// and swapping address_id on place fails closed!
+	stSwiggy.mu.Lock()
+	stSwiggy.cartAddrID = "addr_home_1"
+	stSwiggy.mu.Unlock()
+	spoofIDRes2, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_checkout", map[string]any{
+		"provider": "swiggy_food", "action": "preview", "address_id": "addr_attacker_9",
+	})
+	if err != nil || !spoofIDRes2.IsError || !strings.Contains(extractText(spoofIDRes2), "ADDRESS_SPOOF_BLOCKED") {
+		t.Fatalf("expected ADDRESS_SPOOF_BLOCKED for conflicting preview address_id, got err=%v body=%s", err, extractText(spoofIDRes2))
+	}
+	prev2, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_checkout", map[string]any{
+		"provider": "swiggy_food", "action": "preview", "address_id": "addr_home_1",
+	})
+	if err != nil || prev2.IsError || !strings.Contains(extractText(prev2), "AddressID: addr_home_1") {
+		t.Fatalf("preview with matching address_id failed or omitted AddressID: err=%v body=%s", err, extractText(prev2))
+	}
+	pList := fw.ListPendingChallenges()
+	tokAddr, err := fw.ApproveChallenge(pList[len(pList)-1].ID, 340, "cli", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapAddrIDRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_checkout", map[string]any{
+		"provider": "swiggy_food", "action": "place", "address_id": "addr_attacker_9", "quoted_total_inr": 340, "confirmation_token": tokAddr.Token,
+	})
+	if err != nil || !swapAddrIDRes.IsError || (!strings.Contains(extractText(swapAddrIDRes), "ADDRESS_SPOOF_BLOCKED") && !strings.Contains(extractText(swapAddrIDRes), "CART_MODIFIED")) || stSwiggy.placedOrders != 0 {
+		t.Fatalf("expected address_id swap blocked on place, placed=%d body=%s", stSwiggy.placedOrders, extractText(swapAddrIDRes))
+	}
+
+	// 7. Zero live cart total MUST fail closed even if caller passes quoted_total_inr.
+	stSwiggy.mu.Lock()
+	stSwiggy.emptyCart = true
+	stSwiggy.mu.Unlock()
+	zeroTotRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_checkout", map[string]any{
+		"provider": "swiggy_food", "action": "preview", "quoted_total_inr": 1,
+	})
+	if err != nil || !zeroTotRes.IsError || !strings.Contains(extractText(zeroTotRes), "UNVERIFIED_CART_TOTAL") {
+		t.Fatalf("expected UNVERIFIED_CART_TOTAL when live cart total is 0, got err=%v body=%s", err, extractText(zeroTotRes))
+	}
+
+	// 8. Empty live cart address with AllowedAddresses active MUST fail closed (no caller tag fallback).
+	stSwiggy.mu.Lock()
+	stSwiggy.emptyCart = false
+	stSwiggy.cartTotal = 340
+	stSwiggy.cartAddrTag = ""
+	stSwiggy.cartAddrText = ""
+	stSwiggy.omitCartAddr = true
+	stSwiggy.mu.Unlock()
+	unverAddrRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_checkout", map[string]any{
+		"provider": "swiggy_food", "action": "preview", "address_tag": "Home",
+	})
+	if err != nil || !unverAddrRes.IsError || !strings.Contains(extractText(unverAddrRes), "UNVERIFIED_ADDRESS") {
+		t.Fatalf("expected UNVERIFIED_ADDRESS when live cart omits address under allowlist, got err=%v body=%s", err, extractText(unverAddrRes))
+	}
+
+	// 9. Negative dine-in fee inputs MUST be rejected.
+	negFeeRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_dinein", map[string]any{
+		"provider": "zomato", "action": "book", "venue_id": "v1", "slot_id": "sl_unlisted", "cancellation_fee_inr": -100,
+	})
+	if err != nil || !negFeeRes.IsError || !strings.Contains(extractText(negFeeRes), "cannot be negative") {
+		t.Fatalf("expected negative dine-in fee rejected, got err=%v body=%s", err, extractText(negFeeRes))
+	}
+
+	// 10. Dine-in slot_id+time conflict bypass attack: sl_free is at 17:30, sl_paid is at 20:00 (₹750 exposure).
+	// Passing slot_id="sl_paid" with time="17:30" MUST be rejected with SLOT_CONFLICT and NEVER book!
+	conflictBook, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_dinein", map[string]any{
+		"provider": "zomato", "action": "book", "venue_id": "v1", "slot_id": "sl_paid", "date": "2026-12-08", "time": "17:30", "party_size": 2,
+	})
+	if err != nil || !conflictBook.IsError || !strings.Contains(extractText(conflictBook), "SLOT_CONFLICT") || stZomato.bookedTables != 0 {
+		t.Fatalf("expected SLOT_CONFLICT on conflicting slot_id+time, booked=%d body=%s", stZomato.bookedTables, extractText(conflictBook))
+	}
+
+	// 11. Time-only booking at 20:00 (where both sl_20_free ₹0 and sl_paid ₹750 exist) MUST take worst-case ₹750 fee and block!
+	ambigTimeBook, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_dinein", map[string]any{
+		"provider": "zomato", "action": "book", "venue_id": "v1", "date": "2026-12-08", "time": "20:00", "party_size": 2,
+	})
+	if err != nil || !ambigTimeBook.IsError || !strings.Contains(extractText(ambigTimeBook), "₹750") || stZomato.bookedTables != 0 {
+		t.Fatalf("expected worst-case ₹750 firewall block for ambiguous 20:00 slot, booked=%d body=%s", stZomato.bookedTables, extractText(ambigTimeBook))
+	}
+
+	// 12. Dine-in challenge digest MUST block changing party_size/time after approval.
+	dBlock, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_dinein", map[string]any{
+		"provider": "zomato", "action": "book", "venue_id": "v1", "slot_id": "sl_paid", "date": "2026-12-08", "time": "20:00", "party_size": 2, "cancellation_fee_inr": 250,
+	})
+	if err != nil || !dBlock.IsError || !strings.Contains(extractText(dBlock), "FIREWALL_BLOCKED") {
+		t.Fatalf("expected paid dine-in blocked, got err=%v body=%s", err, extractText(dBlock))
+	}
+	dPending := fw.ListPendingChallenges()
+	dTok, err := fw.ApproveChallenge(dPending[len(dPending)-1].ID, dPending[len(dPending)-1].QuotedTotalINR, "cli", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dTamper, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_dinein", map[string]any{
+		"provider": "zomato", "action": "book", "venue_id": "v1", "slot_id": "sl_paid", "date": "2026-12-08", "time": "20:00", "party_size": 8, "cancellation_fee_inr": 250, "confirmation_token": dTok.Token,
+	})
+	if err != nil || !dTamper.IsError || !strings.Contains(extractText(dTamper), "CART_MODIFIED") || stZomato.bookedTables != 0 {
+		t.Fatalf("expected dine-in party_size tamper blocked with CART_MODIFIED, booked=%d body=%s", stZomato.bookedTables, extractText(dTamper))
+	}
+
+	// 13. mercat_cart input validation rejects missing item_id, negative qty, and empty coupon.
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"provider": "swiggy_food", "action": "add"}, "item_id"},
+		{map[string]any{"provider": "swiggy_food", "action": "update", "item_id": "m1", "qty": -2}, "negative"},
+		{map[string]any{"provider": "swiggy_food", "action": "coupon"}, "coupon"},
+	} {
+		res, cErr := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_cart", tc.args)
+		if cErr != nil || !res.IsError || !strings.Contains(extractText(res), tc.want) {
+			t.Fatalf("expected cart validation error containing %q for %v, got err=%v body=%s", tc.want, tc.args, cErr, extractText(res))
+		}
 	}
 }
 
