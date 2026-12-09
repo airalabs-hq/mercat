@@ -3,6 +3,7 @@ package mcpclient_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -88,5 +89,45 @@ func TestDynamicDiscoveryAndRenamedToolResolution(t *testing.T) {
 	}
 	if !strings.Contains(out.RawText, `"received_term":"biryani"`) || !strings.Contains(out.RawText, `"received_locality":"Indiranagar"`) {
 		t.Fatalf("expected canonical params translated to search_term & locality, got %s", out.RawText)
+	}
+}
+
+func TestEnsureToolsDoesNotSwallow401WithStaleCache(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	vault, err := oauth.OpenVault(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stored token appears unexpired locally, but upstream revokes it with HTTP 401.
+	_ = vault.SaveToken(oauth.TokenRecord{
+		ProviderID:  "zomato",
+		AccessToken: "revoked_tok",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	})
+	cache, err := mcpclient.OpenSchemaCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate schema cache to prove EnsureTools(ctx, true) does NOT hide 401 behind stale cache.
+	_ = cache.Put(mcpclient.CachedProviderSchema{
+		ProviderID:   "zomato",
+		Endpoint:     ts.URL,
+		Tools:        []mcpclient.DiscoveredTool{{Name: "search_restaurants"}},
+		DiscoveredAt: time.Now().UTC(),
+	})
+
+	cli := mcpclient.NewClient("zomato", ts.URL, "", vault, cache, ts.Client().Transport, nil)
+	_, err = cli.EnsureTools(context.Background(), true)
+	var authErr *oauth.AuthRequiredError
+	if !errors.As(err, &authErr) || authErr.ProviderID != "zomato" {
+		t.Fatalf("expected *oauth.AuthRequiredError on revoked 401 token despite warm cache, got %v", err)
+	}
+	if !strings.Contains(authErr.Error(), `mercat_status(connect="zomato", force=true)`) {
+		t.Fatalf("expected MCP self-recovery hint in AuthRequiredError, got: %s", authErr.Error())
 	}
 }
