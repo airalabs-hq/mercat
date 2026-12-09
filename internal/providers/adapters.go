@@ -68,10 +68,11 @@ func PluggableSpecs() []PluggableAdapterSpec {
 // Defaults to StateNotConfigured without brittle HTML scraping or anti-bot bypasses,
 // and delegates seamlessly when configured via env var or ~/.mercat/adapters.json.
 type PluggableAdapter struct {
-	spec     PluggableAdapterSpec
-	delegate *MCPProvider
-	endpoint string
-	note     string
+	spec       PluggableAdapterSpec
+	delegate   *MCPProvider
+	endpoint   string
+	note       string
+	invalidErr error
 }
 
 // NewPluggableAdapter initializes a pluggable adapter slot from env vars or <dataDir>/adapters.json.
@@ -93,29 +94,40 @@ func NewPluggableAdapter(spec PluggableAdapterSpec, dataDir string, vault *oauth
 		}
 	}
 
+	cfgHint := "~/.mercat/adapters.json"
+	if dataDir != "" {
+		cfgHint = filepath.Join(dataDir, "adapters.json")
+	}
+
 	if ep == "" {
 		return &PluggableAdapter{
 			spec: spec,
-			note: fmt.Sprintf("Pluggable adapter slot (not configured; set %s or ~/.mercat/adapters.json)", spec.EnvEndpoint),
+			note: fmt.Sprintf("Pluggable adapter slot (not configured; set %s or %s)", spec.EnvEndpoint, cfgHint),
+		}
+	}
+	if err := oauth.ValidateEndpointURL(ep, false); err != nil {
+		return &PluggableAdapter{
+			spec:       spec,
+			note:       fmt.Sprintf("Invalid adapter endpoint %q: %v", ep, err),
+			invalidErr: fmt.Errorf("%s adapter endpoint invalid: %w", spec.ID, err),
 		}
 	}
 
-	if tok != "" && vault != nil {
-		_ = vault.SaveToken(oauth.TokenRecord{
-			ProviderID:  spec.ID,
-			AccessToken: tok,
-		})
-	}
+	// Keep pluggable static tokens strictly in-memory (never persisted to OAuth vault)
+	// so removing a token or changing endpoint never leaks stale credentials.
 	mcpSpec := ProviderSpec{
-		ID:          spec.ID,
-		DisplayName: spec.DisplayName + " (Adapter)",
-		Verticals:   spec.Verticals,
-		Endpoint:    ep,
-		Official:    false,
+		ID:           spec.ID,
+		DisplayName:  spec.DisplayName + " (Adapter)",
+		Verticals:    spec.Verticals,
+		Endpoint:     ep,
+		Official:     false,
+		OptionalAuth: true,
+		StaticToken:  tok,
+		AuthHint:     fmt.Sprintf("set %s or add \"token\" in %s", spec.EnvToken, cfgHint),
 	}
 	return &PluggableAdapter{
 		spec:     spec,
-		delegate: NewMCPProvider(mcpSpec, vault, cache, baseTransport),
+		delegate: NewMCPProvider(mcpSpec, nil, cache, baseTransport),
 		endpoint: ep,
 		note:     "Pluggable external MCP adapter configured",
 	}
@@ -137,18 +149,25 @@ func NewFlipkartAdapter(dataDir string, vault *oauth.Vault, cache *mcpclient.Sch
 }
 
 func (a *PluggableAdapter) unconfiguredErr() error {
+	if a.invalidErr != nil {
+		return a.invalidErr
+	}
 	return fmt.Errorf("%s %w; set %s or configure ~/.mercat/adapters.json", a.spec.ID, ErrAdapterNotConfigured, a.spec.EnvEndpoint)
 }
 
 func (a *PluggableAdapter) Meta(ctx context.Context) ProviderMeta {
 	if a.delegate == nil {
+		st := StateNotConfigured
+		if a.invalidErr != nil {
+			st = StateError
+		}
 		return ProviderMeta{
 			ID:          a.spec.ID,
 			DisplayName: a.spec.DisplayName,
 			Verticals:   a.spec.Verticals,
 			Transport:   "pluggable-adapter",
 			Official:    false,
-			State:       StateNotConfigured,
+			State:       st,
 			Note:        a.note,
 		}
 	}
