@@ -24,6 +24,9 @@ func FormatINR(v float64) string {
 func safeText(s string) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
+	// Neutralize angle brackets so untrusted vendor strings can never break out of <mercat_vendor_data>.
+	s = strings.ReplaceAll(s, "<", "[")
+	s = strings.ReplaceAll(s, ">", "]")
 	return firewall.RedactSensitive(s)
 }
 
@@ -82,8 +85,10 @@ func FormatSearch(vertical providers.Vertical, query string, outcomes []provider
 		rawBytes += o.Result.RawBytes
 		notes = append(notes, fmt.Sprintf("%s=%d", o.ProviderID, len(o.Result.Items)))
 	}
-	fmt.Fprintf(&b, "SEARCH %s %q | hits=%d | %s\n", vertical, query, totalHits, strings.Join(notes, " "))
-	b.WriteString("<mercat_vendor_data>\n")
+	fmt.Fprintf(&b, "SEARCH %s %q | hits=%d\n<mercat_vendor_data>\n", vertical, safeText(query), totalHits)
+	if len(notes) > 0 {
+		fmt.Fprintf(&b, "Sources: %s\n", strings.Join(notes, " "))
+	}
 	for _, o := range outcomes {
 		if o.Err != nil {
 			continue
@@ -106,6 +111,8 @@ func FormatSearch(vertical providers.Vertical, query string, outcomes []provider
 			}
 			if it.ETAMins > 0 {
 				parts = append(parts, fmt.Sprintf("%dm", it.ETAMins))
+			} else if it.ETAText != "" {
+				parts = append(parts, safeText(it.ETAText))
 			}
 			if it.Rating > 0 {
 				parts = append(parts, fmt.Sprintf("%.1f★", it.Rating))
@@ -114,7 +121,7 @@ func FormatSearch(vertical providers.Vertical, query string, outcomes []provider
 				parts = append(parts, safeText(it.OfferSummary))
 			}
 			if it.ID != "" {
-				parts = append(parts, "id:"+it.ID)
+				parts = append(parts, "id:"+safeText(it.ID))
 			}
 			if !it.InStock {
 				parts = append(parts, "[OOS]")
@@ -146,18 +153,21 @@ func FormatCompare(rep compare.CompareReport) string {
 		sort.Strings(keys)
 		notes := make([]string, 0, len(keys))
 		for _, k := range keys {
-			notes = append(notes, k+":"+rep.ProviderNotes[k])
+			notes = append(notes, safeText(k)+":"+safeText(rep.ProviderNotes[k]))
 		}
+		b.WriteString("<mercat_vendor_data>\n")
 		fmt.Fprintf(&b, "Sources: %s\n", strings.Join(notes, " | "))
+	} else {
+		b.WriteString("<mercat_vendor_data>\n")
 	}
-
-	b.WriteString("<mercat_vendor_data>\n")
 	if len(rep.Basket) > 0 {
 		b.WriteString("Basket comparison:\n")
 		for i, bs := range rep.Basket {
 			eta := ""
 			if bs.ETAMins > 0 {
 				eta = fmt.Sprintf(" | %dm", bs.ETAMins)
+			} else if bs.ETAText != "" {
+				eta = " | " + safeText(bs.ETAText)
 			}
 			saveStr := ""
 			if i == 0 && len(rep.Basket) > 1 && rep.Basket[1].MatchedItems == bs.MatchedItems && rep.Basket[1].LandedTotal > bs.LandedTotal {
@@ -210,13 +220,13 @@ func FormatCompare(rep compare.CompareReport) string {
 				line += fmt.Sprintf(" | %.1f★", opt.Rating)
 			}
 			if opt.Coupon != "" {
-				line += " | code:" + opt.Coupon
+				line += " | code:" + safeText(opt.Coupon)
 			}
 			if opt.Cancellation > 0 {
 				line += " | cancel_fee:" + FormatINR(opt.Cancellation)
 			}
 			if opt.ItemID != "" {
-				line += " | id:" + opt.ItemID
+				line += " | id:" + safeText(opt.ItemID)
 			}
 			b.WriteString(line + "\n")
 		}
@@ -232,14 +242,15 @@ func FormatMenu(m providers.MenuResult) string {
 	if title == "" {
 		title = m.RestaurantID
 	}
-	fmt.Fprintf(&b, "MENU [%s] %s", m.ProviderID, safeText(title))
+	fmt.Fprintf(&b, "MENU [%s] | %d items\n<mercat_vendor_data>\n", m.ProviderID, len(m.Items))
+	fmt.Fprintf(&b, "Vendor: %s", safeText(title))
 	if m.Area != "" {
 		fmt.Fprintf(&b, " (%s)", safeText(m.Area))
 	}
 	if m.ETAMins > 0 {
 		fmt.Fprintf(&b, " | %dm", m.ETAMins)
 	}
-	fmt.Fprintf(&b, " | %d items\n<mercat_vendor_data>\n", len(m.Items))
+	b.WriteByte('\n')
 	for _, it := range m.Items {
 		prefix := "- "
 		if vt := vegTag(it.Veg); vt != "" {
@@ -259,7 +270,7 @@ func FormatMenu(m providers.MenuResult) string {
 			line += " | " + safeText(it.Description)
 		}
 		if it.ID != "" {
-			line += " | id:" + it.ID
+			line += " | id:" + safeText(it.ID)
 		}
 		b.WriteString(strings.TrimSpace(line) + "\n")
 	}
@@ -270,9 +281,10 @@ func FormatMenu(m providers.MenuResult) string {
 // FormatCart renders a compact bill breakdown and line items.
 func FormatCart(c providers.CartSummary) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "CART [%s] %s", c.ProviderID, safeText(c.RestaurantName))
+	fmt.Fprintf(&b, "CART [%s]\n<mercat_vendor_data>\n", c.ProviderID)
+	fmt.Fprintf(&b, "Vendor: %s", safeText(c.RestaurantName))
 	if c.CartID != "" {
-		fmt.Fprintf(&b, " (cart:%s)", c.CartID)
+		fmt.Fprintf(&b, " (cart:%s)", safeText(c.CartID))
 	}
 	if c.ETAMins > 0 {
 		fmt.Fprintf(&b, " | %dm", c.ETAMins)
@@ -281,12 +293,11 @@ func FormatCart(c providers.CartSummary) string {
 	if c.AddressTag != "" || c.AddressText != "" {
 		fmt.Fprintf(&b, "Deliver to: %s %s\n", safeText(c.AddressTag), safeText(c.AddressText))
 	}
-	b.WriteString("<mercat_vendor_data>\n")
 	if len(c.Items) == 0 {
 		b.WriteString("(empty cart)\n")
 	} else {
 		for _, ln := range c.Items {
-			fmt.Fprintf(&b, "- %dx %s = %s (id:%s)\n", ln.Qty, safeText(ln.Name), FormatINR(ln.TotalINR), ln.ItemID)
+			fmt.Fprintf(&b, "- %dx %s = %s (id:%s)\n", ln.Qty, safeText(ln.Name), FormatINR(ln.TotalINR), safeText(ln.ItemID))
 		}
 	}
 	fmt.Fprintf(&b, "Bill: items=%s del=%s pack=%s plat=%s tax=%s disc=-%s",
@@ -309,7 +320,7 @@ func FormatDineinSlots(slots []providers.DineinSlot) string {
 			feeNote = fmt.Sprintf("cover=%s cancel_fee=%s (FIREWALL_TOKEN_REQ)", FormatINR(s.CoverChargeINR), FormatINR(s.CancellationFeeINR))
 		}
 		fmt.Fprintf(&b, "- [%s] %s | %s %s | offer:%s | %s | slot:%s\n",
-			s.ProviderID, safeText(s.VenueName), s.Date, s.Time, safeText(s.DiscountLabel), feeNote, s.SlotID)
+			s.ProviderID, safeText(s.VenueName), safeText(s.Date), safeText(s.Time), safeText(s.DiscountLabel), feeNote, safeText(s.SlotID))
 	}
 	b.WriteString("</mercat_vendor_data>")
 	return b.String()
@@ -317,8 +328,8 @@ func FormatDineinSlots(slots []providers.DineinSlot) string {
 
 // FormatDineinBooked formats a confirmed reservation.
 func FormatDineinBooked(r providers.DineinBookResult) string {
-	return fmt.Sprintf("BOOKED [%s] %s | id:%s | %s %s | party:%d | status:%s | offer:%s | cover:%s",
-		r.ProviderID, safeText(r.VenueName), r.BookingID, r.Date, r.Time, r.PartySize, r.Status,
+	return fmt.Sprintf("BOOKED [%s]\n<mercat_vendor_data>\n%s | id:%s | %s %s | party:%d | status:%s | offer:%s | cover:%s\n</mercat_vendor_data>",
+		r.ProviderID, safeText(r.VenueName), safeText(r.BookingID), safeText(r.Date), safeText(r.Time), r.PartySize, safeText(r.Status),
 		safeText(r.OfferApplied), FormatINR(r.CoverChargeINR))
 }
 
@@ -329,13 +340,21 @@ func FormatCheckoutChallenge(ch firewall.ApprovalChallenge, c providers.CartSumm
 	fmt.Fprintf(&b, "\n\nAPPROVAL REQUIRED (Firewall Safe-by-Default)\n")
 	fmt.Fprintf(&b, "Challenge: %s | Provider: %s | Total: %s | Expires: %s",
 		ch.ID, ch.ProviderID, FormatINR(ch.QuotedTotalINR), ch.ExpiresAt.Format("15:04:05 UTC"))
+	if ch.AddressID != "" {
+		fmt.Fprintf(&b, " | AddressID: %s", safeText(ch.AddressID))
+	}
 	if ch.CartDigest != "" {
 		fmt.Fprintf(&b, " | Pin: %s", ch.CartDigest)
 	}
 	b.WriteByte('\n')
 	fmt.Fprintf(&b, "Terminal approve: mercat firewall approve %s --max %.0f\n", ch.ID, math.Ceil(ch.QuotedTotalINR))
-	fmt.Fprintf(&b, "Then call: mercat_checkout(action=\"place\", provider=%q, confirmation_token=\"<token>\", quoted_total_inr=%.2f)",
-		ch.ProviderID, ch.QuotedTotalINR)
+	if ch.AddressID != "" {
+		fmt.Fprintf(&b, "Then call: mercat_checkout(action=\"place\", provider=%q, address_id=%q, confirmation_token=\"<token>\", quoted_total_inr=%.2f)",
+			ch.ProviderID, safeText(ch.AddressID), ch.QuotedTotalINR)
+	} else {
+		fmt.Fprintf(&b, "Then call: mercat_checkout(action=\"place\", provider=%q, confirmation_token=\"<token>\", quoted_total_inr=%.2f)",
+			ch.ProviderID, ch.QuotedTotalINR)
+	}
 	return b.String()
 }
 
@@ -345,8 +364,8 @@ func FormatCheckoutReceipt(r providers.CheckoutReceipt) string {
 	if r.ETAMins > 0 {
 		eta = fmt.Sprintf(" | eta:%dm", r.ETAMins)
 	}
-	return fmt.Sprintf("ORDER PLACED [%s] id:%s | status:%s | total:%s%s | addr:%s",
-		r.ProviderID, r.OrderID, r.Status, FormatINR(r.TotalINR), eta, safeText(r.AddressText))
+	return fmt.Sprintf("ORDER PLACED [%s]\n<mercat_vendor_data>\nid:%s | status:%s | total:%s%s | addr:%s\n</mercat_vendor_data>",
+		r.ProviderID, safeText(r.OrderID), safeText(r.Status), FormatINR(r.TotalINR), eta, safeText(r.AddressText))
 }
 
 // FormatOrders formats order/booking history concisely.
@@ -359,7 +378,7 @@ func FormatOrders(orders []providers.OrderSummary) string {
 			eta = fmt.Sprintf(" | eta:%dm", o.ETAMins)
 		}
 		fmt.Fprintf(&b, "- [%s/%s] %s | %s | %s%s | %s | id:%s\n",
-			o.ProviderID, o.Vertical, safeText(o.VendorName), o.Status, FormatINR(o.TotalINR), eta, safeText(o.ItemsBrief), o.OrderID)
+			o.ProviderID, o.Vertical, safeText(o.VendorName), safeText(o.Status), FormatINR(o.TotalINR), eta, safeText(o.ItemsBrief), safeText(o.OrderID))
 	}
 	b.WriteString("</mercat_vendor_data>")
 	return b.String()
