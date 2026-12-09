@@ -1,10 +1,10 @@
 {
-  "version": "0.1.0",
-  "description": "Token-optimized, firewall-gated Indian food, grocery & dine-in MCP hub",
+  "version": "0.2.0",
+  "description": "Token-optimized, firewall-gated Indian food, grocery, shopping & dine-in MCP hub",
   "homepage": "https://github.com/airalabs-hq/mercat",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/airalabs-hq/mercat/releases/download/v0.1.0/mercat_windows_amd64.zip",
+      "url": "https://github.com/airalabs-hq/mercat/releases/download/v0.2.0/mercat_windows_amd64.zip",
       "hash": "SHA256_WINDOWS_AMD64"
     }
   },
