@@ -23,17 +23,18 @@ Use this skill when the user wants to search, compare prices, build draft carts,
    ```bash
    ~/.local/bin/mercat connect --agent auto --json
    ```
-4. Connect official providers via OAuth 2.1 PKCE (browser loopback):
+4. Connect official providers via OAuth 2.1 PKCE (either directly from chat via `mercat_status(connect="swiggy")` / `mercat_status(connect="zomato")` / `mercat_status(connect="zepto")`, or from terminal):
    ```bash
    ~/.local/bin/mercat connect swiggy
    ~/.local/bin/mercat connect zomato
    ~/.local/bin/mercat connect zepto
    ```
+   Pass `--force` (CLI) or `force=true` (MCP) to re-authenticate an existing session.
 
 ## Tool Playbook (9 Consolidated Tools)
 
-- **Check providers and firewall rules:** `mercat_status` (`mercat://status`, `mercat://providers`, `mercat://firewall`)
-- **Cross-platform price & ETA comparison:** `mercat_compare` (`vertical="food|grocery|shopping|dinein|experiences"`, `query` or `items[]` for grocery basket, `area`, `sort_by="landed_cost|eta|rating|unit_price"`)
+- **Check providers, start OAuth login, and inspect firewall rules:** `mercat_status` (`refresh=true` to refresh upstream tool schemas; `connect="swiggy|zomato|zepto"` to start an allowlisted loopback OAuth 2.1 PKCE login and return a clickable browser link; resources `mercat://status`, `mercat://providers`, `mercat://firewall`)
+- **Cross-platform price & ETA comparison:** `mercat_compare` (`vertical="food|grocery|shopping|dinein|experiences"`, `query` or `items[]` for grocery or shopping basket, `area`, `sort_by="landed_cost|eta|rating|unit_price"`)
 - **Search restaurants, groceries, retail products, or venues:** `mercat_search` (`vertical`, `query`, `providers[]`, `area`, `veg_only`)
 - **Inspect restaurant menus or product specs:** `mercat_catalog` (`provider`, `vendor_id` / `restaurant_id` / `product_id`, `query`, `veg_only`)
 - **Manage draft carts & evaluate coupons:** `mercat_cart` (`provider`, `action="view|add|update|remove|clear|coupon"`, `restaurant_id`, `item_id`, `qty`, `coupon`)
