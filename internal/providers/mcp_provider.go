@@ -13,13 +13,16 @@ import (
 
 // ProviderSpec defines an official or configured MCP provider endpoint.
 type ProviderSpec struct {
-	ID          string
-	DisplayName string
-	Verticals   []Vertical
-	Endpoint    string
-	AuthIssuer  string
-	Official    bool
-	Aliases     map[mcpclient.Capability][]string
+	ID           string
+	DisplayName  string
+	Verticals    []Vertical
+	Endpoint     string
+	AuthIssuer   string
+	Official     bool
+	OptionalAuth bool
+	StaticToken  string
+	AuthHint     string
+	Aliases      map[mcpclient.Capability][]string
 }
 
 // OfficialSpecs lists the 6 first-class official Indian commerce Streamable HTTP MCP servers.
@@ -88,10 +91,14 @@ type MCPProvider struct {
 // NewMCPProvider constructs an MCPProvider from a spec, vault, and schema cache.
 func NewMCPProvider(spec ProviderSpec, vault *oauth.Vault, cache *mcpclient.SchemaCache, baseTransport http.RoundTripper) *MCPProvider {
 	return &MCPProvider{
-		spec:          spec,
-		vault:         vault,
-		cache:         cache,
-		client:        mcpclient.NewClient(spec.ID, spec.Endpoint, spec.AuthIssuer, vault, cache, baseTransport, spec.Aliases),
+		spec: spec,
+		vault: vault,
+		cache: cache,
+		client: mcpclient.NewClientWithOptions(spec.ID, spec.Endpoint, spec.AuthIssuer, mcpclient.ClientOptions{
+			OptionalAuth: spec.OptionalAuth,
+			StaticToken:  spec.StaticToken,
+			AuthHint:     spec.AuthHint,
+		}, vault, cache, baseTransport, spec.Aliases),
 		baseTransport: baseTransport,
 	}
 }
@@ -99,7 +106,13 @@ func NewMCPProvider(spec ProviderSpec, vault *oauth.Vault, cache *mcpclient.Sche
 func (p *MCPProvider) Meta(_ context.Context) ProviderMeta {
 	state := StateAuthRequired
 	note := "Run: mercat connect " + p.spec.ID
-	if p.vault != nil {
+	if p.spec.OptionalAuth || strings.TrimSpace(p.spec.StaticToken) != "" {
+		state = StateConnected
+		note = "Adapter ready"
+		if strings.TrimSpace(p.spec.StaticToken) != "" {
+			note = "Adapter ready (authenticated)"
+		}
+	} else if p.vault != nil {
 		if tok, ok := p.vault.GetToken(p.spec.ID, p.spec.AuthIssuer); ok && strings.TrimSpace(tok.AccessToken) != "" {
 			if tok.IsExpired(time.Now().UTC(), 15*time.Second) && tok.RefreshToken == "" {
 				state = StateAuthRequired
@@ -207,9 +220,15 @@ func (p *MCPProvider) Search(ctx context.Context, req SearchRequest) (SearchResu
 }
 
 func (p *MCPProvider) GetMenu(ctx context.Context, req MenuRequest) (MenuResult, error) {
-	args := map[string]any{
-		"restaurant_id": req.RestaurantID,
-		"item_id":       req.RestaurantID,
+	args := map[string]any{}
+	if req.RestaurantID != "" {
+		args["restaurant_id"] = req.RestaurantID
+	}
+	if req.ProductID != "" {
+		args["item_id"] = req.ProductID
+		if req.RestaurantID == "" {
+			args["restaurant_id"] = req.ProductID
+		}
 	}
 	if req.Query != "" {
 		args["query"] = req.Query
@@ -232,7 +251,11 @@ func (p *MCPProvider) GetMenu(ctx context.Context, req MenuRequest) (MenuResult,
 	if req.Query != "" && fetchLim > 0 {
 		fetchLim = fetchLim * 3
 	}
-	res := NormalizeMenuPayload(p.spec.ID, req.RestaurantID, decoded, req.VegOnly, fetchLim)
+	targetID := req.RestaurantID
+	if targetID == "" {
+		targetID = req.ProductID
+	}
+	res := NormalizeMenuPayload(p.spec.ID, targetID, decoded, req.VegOnly, fetchLim)
 	if q := strings.ToLower(strings.TrimSpace(req.Query)); q != "" {
 		matched := make([]MenuItem, 0, len(res.Items))
 		for _, it := range res.Items {
@@ -283,10 +306,17 @@ func (p *MCPProvider) MutateCart(ctx context.Context, mut CartMutation) (CartSum
 			qty = 1
 		}
 		args["qty"] = qty
-	case "update", "remove":
+	case "update":
 		cap = mcpclient.CapCartUpdate
 		args["item_id"] = mut.ItemID
 		args["qty"] = mut.Qty
+		if mut.RestaurantID != "" {
+			args["restaurant_id"] = mut.RestaurantID
+		}
+	case "remove":
+		cap = mcpclient.CapCartUpdate
+		args["item_id"] = mut.ItemID
+		args["qty"] = 0
 		if mut.RestaurantID != "" {
 			args["restaurant_id"] = mut.RestaurantID
 		}
@@ -311,7 +341,7 @@ func (p *MCPProvider) MutateCart(ctx context.Context, mut CartMutation) (CartSum
 	}
 	cs := NormalizeCartPayload(p.spec.ID, DecodePayload(out.RawText, out.Structured))
 	cs.RawBytes = out.RawBytes
-	if len(cs.Items) == 0 && cs.TotalINR == 0 && mut.Action != "clear" {
+	if len(cs.Items) == 0 && cs.TotalINR == 0 && mut.Action != "clear" && mut.Action != "remove" {
 		if refreshed, gErr := p.GetCart(ctx); gErr == nil {
 			refreshed.RawBytes += out.RawBytes
 			return refreshed, nil
