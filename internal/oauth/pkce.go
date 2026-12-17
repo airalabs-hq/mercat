@@ -66,15 +66,15 @@ func RandomState() (string, error) {
 
 // RegisterDynamicClient performs RFC 7591 dynamic client registration on registrationEndpoint.
 func RegisterDynamicClient(ctx context.Context, httpClient *http.Client, issuer, registrationEndpoint, redirectURI string) (ClientRegistration, error) {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 12 * time.Second}
-	}
 	if strings.TrimSpace(registrationEndpoint) == "" {
 		return ClientRegistration{}, errors.New("authorization server does not advertise registration_endpoint; pass --client-id")
 	}
-	if err := ValidateEndpointURL(registrationEndpoint, false); err != nil {
+	requireHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(issuer)), "https://") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(registrationEndpoint)), "https://")
+	if err := ValidateEndpointURL(registrationEndpoint, requireHTTPS); err != nil {
 		return ClientRegistration{}, err
 	}
+	safeClient := safeOAuthHTTPClient(httpClient, requireHTTPS, false)
 	payload := map[string]any{
 		"client_name":                "mercat",
 		"redirect_uris":              []string{redirectURI},
@@ -89,7 +89,7 @@ func RegisterDynamicClient(ctx context.Context, httpClient *http.Client, issuer,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	resp, err := httpClient.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return ClientRegistration{}, err
 	}
@@ -198,16 +198,18 @@ func RefreshAccessToken(ctx context.Context, httpClient *http.Client, tokenEndpo
 }
 
 func postTokenForm(ctx context.Context, httpClient *http.Client, tokenEndpoint string, form url.Values) (TokenRecord, error) {
-	if err := ValidateEndpointURL(tokenEndpoint, false); err != nil {
+	requireHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(tokenEndpoint)), "https://")
+	if err := ValidateEndpointURL(tokenEndpoint, requireHTTPS); err != nil {
 		return TokenRecord{}, err
 	}
+	safeClient := safeOAuthHTTPClient(httpClient, requireHTTPS, false)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return TokenRecord{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := httpClient.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return TokenRecord{}, err
 	}
@@ -382,19 +384,19 @@ func StartLoopbackAuth(ctx context.Context, vault *Vault, httpClient *http.Clien
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		// Validate CSRF state FIRST and never terminate the pending login on mismatched/unauthenticated requests (anti-DoS).
+		if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, callbackHTML(opts.DisplayName, false, "State mismatch (ignored; retry login from original link)"))
+			return
+		}
 		if errMsg := q.Get("error"); errMsg != "" {
 			desc := q.Get("error_description")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, callbackHTML(opts.DisplayName, false, errMsg+" "+desc))
 			deliver(cbResult{err: fmt.Errorf("oauth denied: %s %s", errMsg, desc)})
-			return
-		}
-		if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, callbackHTML(opts.DisplayName, false, "State mismatch"))
-			deliver(cbResult{err: errors.New("oauth state mismatch")})
 			return
 		}
 		code := q.Get("code")
@@ -578,11 +580,15 @@ func (t *BearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	var bodyCopy []byte
 	if req.Body != nil {
+		const maxBearerBodyBytes = 16 << 20
 		var err error
-		bodyCopy, err = io.ReadAll(req.Body)
+		bodyCopy, err = io.ReadAll(io.LimitReader(req.Body, maxBearerBodyBytes+1))
 		_ = req.Body.Close()
 		if err != nil {
 			return nil, err
+		}
+		if len(bodyCopy) > maxBearerBodyBytes {
+			return nil, fmt.Errorf("request body exceeds %d byte limit", maxBearerBodyBytes)
 		}
 	}
 
