@@ -1,6 +1,7 @@
 package firewall
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -159,7 +161,17 @@ func ComputeDineinDigest(providerID, venueID, slotID, date, timeStr string, part
 	return "dine_" + hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+const (
+	maxAuditBytes  = 2 << 20 // 2 MiB rotation threshold for audit.jsonl
+	keepAuditBytes = 1 << 20 // Retain latest ~1 MiB upon rotation
+)
+
+func isInvalidAmount(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0)
+}
+
 // Open opens or initializes the firewall engine in dataDir.
+// Fails closed if an existing firewall.json is corrupted rather than silently resetting policies.
 func Open(dataDir string) (*Engine, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("firewall: empty dataDir")
@@ -178,7 +190,9 @@ func Open(dataDir string) (*Engine, error) {
 			Tokens:     make(map[string]*ConfirmationToken),
 		},
 	}
-	e.syncFromDiskLocked(true)
+	if err := e.syncFromDiskLocked(true); err != nil {
+		return nil, err
+	}
 	return e, nil
 }
 
@@ -186,33 +200,54 @@ func (e *Engine) withMutationLock(fn func() error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return filelock.WithLock(e.lockPath, func() error {
-		e.syncFromDiskLocked(true)
+		if err := e.syncFromDiskLocked(true); err != nil {
+			return err
+		}
 		return fn()
 	})
 }
 
 // syncFromDiskLocked reloads firewall.json whenever another process (e.g. CLI vs daemon) atomically replaced it.
-func (e *Engine) syncFromDiskLocked(force bool) {
+func (e *Engine) syncFromDiskLocked(force bool) error {
 	fi, err := os.Stat(e.statePath)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	if !force && e.lastInfo != nil && os.SameFile(fi, e.lastInfo) && fi.ModTime().Equal(e.lastModTime) && fi.Size() == e.lastSize {
-		return
+		return nil
 	}
 	raw, err := os.ReadFile(e.statePath)
-	if err != nil || len(raw) == 0 {
-		return
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
 	}
 	var ps persistedState
-	if json.Unmarshal(raw, &ps) != nil {
-		return
+	if err := json.Unmarshal(raw, &ps); err != nil {
+		return fmt.Errorf("firewall: corrupt policy file %s: %w", e.statePath, err)
 	}
-	if ps.Policy.CheckoutMode == "" {
+	mode := strings.ToLower(strings.TrimSpace(ps.Policy.CheckoutMode))
+	if ps.Policy.LockAll || mode == "locked" {
+		ps.Policy.CheckoutMode = "locked"
+		ps.Policy.LockAll = true
+	} else {
+		// Fail closed on empty or unrecognized checkout_mode; mercat always requires human confirmation tokens.
 		ps.Policy.CheckoutMode = "confirm_required"
+		ps.Policy.LockAll = false
 	}
+	ps.Policy.RequireHumanToken = true
 	if ps.Policy.TokenTTLSeconds <= 0 {
 		ps.Policy.TokenTTLSeconds = 180
+	}
+	if isInvalidAmount(ps.Policy.MaxSpendINR) || ps.Policy.MaxSpendINR <= 0 {
+		ps.Policy.MaxSpendINR = DefaultPolicy().MaxSpendINR
 	}
 	if ps.Challenges == nil {
 		ps.Challenges = make(map[string]*ApprovalChallenge)
@@ -224,6 +259,7 @@ func (e *Engine) syncFromDiskLocked(force bool) {
 	e.lastInfo = fi
 	e.lastModTime = fi.ModTime()
 	e.lastSize = fi.Size()
+	return nil
 }
 
 func (e *Engine) saveLocked() error {
@@ -258,6 +294,11 @@ func (e *Engine) appendAuditLocked(entry AuditEntry) {
 	if entry.Timestamp.IsZero() {
 		entry.Timestamp = time.Now().UTC()
 	}
+	if isInvalidAmount(entry.AmountINR) {
+		entry.AmountINR = 0
+	}
+	entry.Address = RedactSensitive(entry.Address)
+	entry.Reason = RedactSensitive(entry.Reason)
 	b, err := json.Marshal(entry)
 	if err != nil {
 		return
@@ -268,6 +309,29 @@ func (e *Engine) appendAuditLocked(entry AuditEntry) {
 	}
 	_, _ = f.Write(append(b, '\n'))
 	_ = f.Close()
+	if fi, err := os.Stat(e.auditPath); err == nil && fi.Size() > maxAuditBytes {
+		e.rotateAuditLocked()
+	}
+}
+
+func (e *Engine) rotateAuditLocked() {
+	raw, err := os.ReadFile(e.auditPath)
+	if err != nil || len(raw) <= keepAuditBytes {
+		return
+	}
+	tail := raw[len(raw)-keepAuditBytes:]
+	if nl := bytes.IndexByte(tail, '\n'); nl >= 0 && nl+1 < len(tail) {
+		tail = tail[nl+1:]
+	}
+	tmp := fmt.Sprintf("%s.mercat.%d.%s.tmp", e.auditPath, os.Getpid(), randomHex(4))
+	if err := os.WriteFile(tmp, tail, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, e.auditPath); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = os.Chmod(e.auditPath, 0o600)
 }
 
 func (e *Engine) pruneExpiredLocked(now time.Time) {
@@ -306,18 +370,51 @@ func (e *Engine) findTokenLocked(candidate string) (string, *ConfirmationToken, 
 func (e *Engine) Policy() Policy {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.syncFromDiskLocked(false)
+	_ = e.syncFromDiskLocked(false)
+	return e.policyCopyLocked()
+}
+
+func (e *Engine) policyCopyLocked() Policy {
 	p := e.state.Policy
 	p.AllowedAddresses = append([]string(nil), p.AllowedAddresses...)
 	p.BlockedProviders = append([]string(nil), p.BlockedProviders...)
 	return p
 }
 
+// Snapshot returns the policy, pending challenges, and active token count under a single lock and stat check.
+func (e *Engine) Snapshot() (Policy, []ApprovalChallenge, int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.syncFromDiskLocked(false)
+	now := time.Now().UTC()
+	e.pruneExpiredLocked(now)
+	pol := e.policyCopyLocked()
+	var pending []ApprovalChallenge
+	for _, ch := range e.state.Challenges {
+		if ch.Status == "pending" && now.Before(ch.ExpiresAt) {
+			pending = append(pending, *ch)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if !pending[i].CreatedAt.Equal(pending[j].CreatedAt) {
+			return pending[i].CreatedAt.Before(pending[j].CreatedAt)
+		}
+		return pending[i].ID < pending[j].ID
+	})
+	active := 0
+	for _, t := range e.state.Tokens {
+		if !t.Used && now.Before(t.ExpiresAt) {
+			active++
+		}
+	}
+	return pol, pending, active
+}
+
 // BlockedProviderMap returns a set of blocked provider IDs.
 func (e *Engine) BlockedProviderMap() map[string]bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.syncFromDiskLocked(false)
+	_ = e.syncFromDiskLocked(false)
 	out := make(map[string]bool, len(e.state.Policy.BlockedProviders))
 	for _, p := range e.state.Policy.BlockedProviders {
 		out[strings.ToLower(strings.TrimSpace(p))] = true
@@ -329,7 +426,7 @@ func (e *Engine) BlockedProviderMap() map[string]bool {
 func (e *Engine) IsProviderBlocked(providerID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.syncFromDiskLocked(false)
+	_ = e.syncFromDiskLocked(false)
 	return e.isBlockedLocked(providerID)
 }
 
@@ -402,8 +499,8 @@ func (e *Engine) UnblockProvider(providerID string) error {
 
 // SetMaxSpendINR updates the maximum INR spend cap per order (CLI-only).
 func (e *Engine) SetMaxSpendINR(maxINR float64) error {
-	if maxINR <= 0 {
-		return errors.New("max spend cap must be positive (use 'mercat firewall lock' to pause all spending)")
+	if isInvalidAmount(maxINR) || maxINR <= 0 {
+		return errors.New("max spend cap must be a finite positive number (use 'mercat firewall lock' to pause all spending)")
 	}
 	return e.withMutationLock(func() error {
 		e.state.Policy.MaxSpendINR = maxINR
@@ -453,7 +550,7 @@ func (e *Engine) RemoveAddress(rule string) error {
 func (e *Engine) CheckAddress(tag, fullText string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.syncFromDiskLocked(false)
+	_ = e.syncFromDiskLocked(false)
 	return e.checkAddressLocked(tag, fullText)
 }
 
@@ -508,6 +605,13 @@ func (e *Engine) CreateChallenge(req ApprovalChallenge) (ApprovalChallenge, erro
 				return err
 			}
 		}
+		if isInvalidAmount(req.QuotedTotalINR) || req.QuotedTotalINR < 0 || isInvalidAmount(req.CancellationFeeINR) || req.CancellationFeeINR < 0 {
+			e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, Decision: "denied", Reason: "invalid_amount"})
+			return &DeniedError{
+				Code:    "INVALID_AMOUNT",
+				Message: "quoted amount must be a finite non-negative number",
+			}
+		}
 		if e.state.Policy.MaxSpendINR > 0 && req.QuotedTotalINR > e.state.Policy.MaxSpendINR {
 			e.appendAuditLocked(AuditEntry{Event: "challenge_denied", ProviderID: req.ProviderID, AmountINR: req.QuotedTotalINR, Decision: "denied", Reason: "exceeds_max_spend"})
 			return &DeniedError{
@@ -559,7 +663,7 @@ func (e *Engine) CreateChallenge(req ApprovalChallenge) (ApprovalChallenge, erro
 func (e *Engine) ListPendingChallenges() []ApprovalChallenge {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.syncFromDiskLocked(false)
+	_ = e.syncFromDiskLocked(false)
 	now := time.Now().UTC()
 	e.pruneExpiredLocked(now)
 	var out []ApprovalChallenge
@@ -657,15 +761,21 @@ func (e *Engine) ApproveChallenge(challengeID string, maxAmountOverride float64,
 		if ch.Status != "pending" || now.After(ch.ExpiresAt) {
 			return fmt.Errorf("challenge %s is %s", ch.ID, ch.Status)
 		}
-		if maxAmountOverride < 0 {
-			return errors.New("approval cap cannot be negative")
+		if e.isBlockedLocked(ch.ProviderID) {
+			return &DeniedError{
+				Code:    "PROVIDER_BLOCKED",
+				Message: fmt.Sprintf("provider %s is blocked by firewall", ch.ProviderID),
+			}
+		}
+		if isInvalidAmount(maxAmountOverride) || maxAmountOverride < 0 {
+			return errors.New("approval cap must be a finite non-negative number")
 		}
 		capAmt := ch.QuotedTotalINR
 		if maxAmountOverride > 0 {
 			capAmt = maxAmountOverride
 		}
-		if capAmt < 0 {
-			return errors.New("approval cap cannot be negative")
+		if isInvalidAmount(capAmt) || capAmt < 0 {
+			return errors.New("approval cap must be a finite non-negative number")
 		}
 		if e.state.Policy.MaxSpendINR > 0 && capAmt > e.state.Policy.MaxSpendINR {
 			return fmt.Errorf("approval cap ₹%.2f exceeds policy max_spend_inr ₹%.2f", capAmt, e.state.Policy.MaxSpendINR)
@@ -718,11 +828,11 @@ func (e *Engine) MintToken(providerID, kind string, maxAmountINR float64, addres
 	if kind == "" {
 		kind = "checkout"
 	}
-	if kind == "checkout" && maxAmountINR <= 0 {
-		return ConfirmationToken{}, errors.New("max_amount_inr must be positive for checkout tokens")
+	if kind == "checkout" && (isInvalidAmount(maxAmountINR) || maxAmountINR <= 0) {
+		return ConfirmationToken{}, errors.New("max_amount_inr must be a finite positive number for checkout tokens")
 	}
-	if maxAmountINR < 0 {
-		return ConfirmationToken{}, errors.New("max_amount_inr cannot be negative")
+	if isInvalidAmount(maxAmountINR) || maxAmountINR < 0 {
+		return ConfirmationToken{}, errors.New("max_amount_inr must be a finite non-negative number")
 	}
 	var minted ConfirmationToken
 	err := e.withMutationLock(func() error {
@@ -731,6 +841,12 @@ func (e *Engine) MintToken(providerID, kind string, maxAmountINR float64, addres
 			return &DeniedError{
 				Code:    "FIREWALL_LOCKED",
 				Message: "firewall is locked; run `mercat firewall unlock` before minting tokens",
+			}
+		}
+		if e.isBlockedLocked(providerID) {
+			return &DeniedError{
+				Code:    "PROVIDER_BLOCKED",
+				Message: fmt.Sprintf("provider %s is blocked by firewall", providerID),
 			}
 		}
 		if e.state.Policy.MaxSpendINR > 0 && maxAmountINR > e.state.Policy.MaxSpendINR {
@@ -808,6 +924,9 @@ func (e *Engine) AuthorizeAndConsumeWithDigest(kind, providerID, tokenStr string
 				return deny("ADDRESS_DENIED", err.Error())
 			}
 		}
+		if isInvalidAmount(quotedTotalINR) || quotedTotalINR < 0 {
+			return deny("INVALID_AMOUNT", "quoted amount must be a finite non-negative number")
+		}
 		if e.state.Policy.MaxSpendINR > 0 && quotedTotalINR > e.state.Policy.MaxSpendINR {
 			return deny("SPEND_CAP_EXCEEDED", fmt.Sprintf("total ₹%.2f exceeds policy max spend cap ₹%.2f", quotedTotalINR, e.state.Policy.MaxSpendINR))
 		}
@@ -877,7 +996,7 @@ func (e *Engine) AuthorizeAndConsumeWithDigest(kind, providerID, tokenStr string
 func (e *Engine) ActiveTokenCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.syncFromDiskLocked(false)
+	_ = e.syncFromDiskLocked(false)
 	now := time.Now().UTC()
 	cnt := 0
 	for _, t := range e.state.Tokens {
