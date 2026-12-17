@@ -25,7 +25,8 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ -z "$TAG" ] || [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.1.0")
+            FALLBACK_VER=$(sed -n 's/^var Version = "\([^"]*\)".*/\1/p' internal/version/version.go | head -n 1)
+            TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v${FALLBACK_VER:-0.2.1}")
           fi
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
