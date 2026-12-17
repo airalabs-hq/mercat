@@ -35,6 +35,7 @@ type capabilityRule struct {
 	PreferTokens []string
 	AvoidTokens  []string
 	RequireRead  bool
+	RequireWrite bool
 }
 
 var defaultCapabilityRules = map[Capability]capabilityRule{
@@ -42,110 +43,133 @@ var defaultCapabilityRules = map[Capability]capabilityRule{
 		ExactNames:   []string{"search_restaurants", "find_restaurants", "search_food", "get_restaurants_for_keyword", "search_dishes"},
 		MustAny:      []string{"search", "find", "discover", "query", "browse"},
 		PreferTokens: []string{"restaurant", "food", "dish", "menu", "meal", "eat"},
-		AvoidTokens:  []string{"cart", "order", "checkout", "pay", "book", "table", "dine"},
+		AvoidTokens:  []string{"cart", "order", "checkout", "pay", "book", "table", "dine", "dineout", "dinein"},
+		RequireRead:  true,
 	},
 	CapSearchGrocery: {
 		ExactNames:   []string{"search_products", "search_items", "search_catalog", "catalog_search", "search_instamart", "search_groceries"},
 		MustAny:      []string{"search", "find", "lookup", "browse", "catalog"},
 		PreferTokens: []string{"product", "item", "grocery", "instamart", "catalog", "sku", "store"},
 		AvoidTokens:  []string{"cart", "order", "checkout", "pay"},
+		RequireRead:  true,
 	},
 	CapSearchShopping: {
 		ExactNames:   []string{"search_products", "search_shopping", "product_search", "search_items", "search_catalog", "search_amazon", "search_flipkart"},
 		MustAny:      []string{"search", "find", "lookup", "browse", "catalog"},
 		PreferTokens: []string{"product", "item", "shopping", "catalog", "asin", "fsn", "sku", "deal"},
 		AvoidTokens:  []string{"cart", "order", "checkout", "pay", "book", "table"},
+		RequireRead:  true,
 	},
 	CapSearchDinein: {
 		ExactNames:   []string{"search_dineout", "search_dining", "find_tables", "search_dinein", "search_restaurants_dinein"},
 		MustAny:      []string{"search", "find", "list", "browse"},
-		PreferTokens: []string{"dine", "dineout", "table", "reservation", "venue", "restaurant"},
-		AvoidTokens:  []string{"book", "reserve", "confirm", "cart", "checkout"},
+		PreferTokens: []string{"dine", "dineout", "dinein", "dining", "table", "reservation", "venue", "restaurant"},
+		AvoidTokens:  []string{"book", "booking", "reserve", "confirm", "cart", "checkout"},
+		RequireRead:  true,
 	},
 	CapSearchScenes: {
 		ExactNames:   []string{"search_scenes", "search_events", "discover_experiences", "list_scenes"},
 		MustAny:      []string{"search", "find", "list", "discover"},
 		PreferTokens: []string{"scene", "event", "experience", "show", "ticket"},
-		AvoidTokens:  []string{"book", "checkout", "pay"},
+		AvoidTokens:  []string{"book", "booking", "checkout", "pay"},
+		RequireRead:  true,
 	},
 	CapGetMenu: {
 		ExactNames:   []string{"get_menu", "fetch_menu", "restaurant_menu", "get_restaurant_menu", "product_details", "catalog_lookup"},
-		MustAny:      []string{"menu", "detail", "lookup", "info", "items"},
+		MustAny:      []string{"menu", "detail", "lookup", "info", "item"},
 		PreferTokens: []string{"restaurant", "menu", "catalog", "product", "item", "dish"},
 		AvoidTokens:  []string{"cart", "checkout", "order"},
+		RequireRead:  true,
 	},
 	CapCartView: {
 		ExactNames:   []string{"get_cart", "view_cart", "fetch_cart", "cart_summary", "get_active_cart"},
 		MustAny:      []string{"cart", "basket"},
 		PreferTokens: []string{"get", "view", "fetch", "show", "read", "summary", "active"},
 		AvoidTokens:  []string{"add", "update", "modify", "edit", "set", "apply", "clear", "remove", "delete", "checkout", "place"},
+		RequireRead:  true,
 	},
 	CapCartAdd: {
 		ExactNames:   []string{"add_to_cart", "cart_add", "add_item_to_cart", "update_cart_item"},
 		MustAny:      []string{"cart", "basket"},
 		PreferTokens: []string{"add", "insert", "put", "item"},
 		AvoidTokens:  []string{"clear", "empty", "checkout", "place", "order"},
+		RequireWrite: true,
 	},
 	CapCartUpdate: {
 		ExactNames:   []string{"update_cart", "modify_cart", "update_cart_item", "set_cart_quantity", "remove_from_cart"},
 		MustAny:      []string{"cart", "basket"},
 		PreferTokens: []string{"update", "modify", "edit", "set", "remove", "qty", "quantity"},
 		AvoidTokens:  []string{"clear", "checkout", "place"},
+		RequireWrite: true,
 	},
 	CapCartClear: {
 		ExactNames:   []string{"clear_cart", "empty_cart", "reset_cart"},
 		MustAny:      []string{"cart", "basket"},
 		PreferTokens: []string{"clear", "empty", "reset", "delete"},
 		AvoidTokens:  []string{"checkout", "place"},
+		RequireWrite: true,
 	},
 	CapApplyCoupon: {
 		ExactNames:   []string{"apply_coupon", "apply_promo", "list_coupons", "apply_offer"},
 		MustAny:      []string{"coupon", "promo", "offer", "discount"},
 		PreferTokens: []string{"apply", "coupon", "promo", "offer", "cart"},
 		AvoidTokens:  []string{"checkout", "pay"},
+		RequireWrite: true,
 	},
 	CapDineinSlots: {
 		ExactNames:   []string{"get_slots", "list_slots", "dinein_slots", "check_availability", "get_time_slots"},
-		MustAny:      []string{"slot", "availability", "time", "table"},
-		PreferTokens: []string{"get", "list", "check", "dine", "table", "slot", "offer"},
-		AvoidTokens:  []string{"book", "confirm", "reserve", "cancel", "pay"},
+		MustAny:      []string{"slot", "availability", "available", "time", "table"},
+		PreferTokens: []string{"get", "list", "check", "dine", "dineout", "dinein", "table", "slot", "offer"},
+		AvoidTokens:  []string{"book", "booking", "confirm", "reserve", "reservation", "cancel", "pay"},
+		RequireRead:  true,
 	},
 	CapDineinBook: {
 		ExactNames:   []string{"book_table", "reserve_table", "create_booking", "confirm_reservation"},
-		MustAny:      []string{"book", "reserve", "reservation"},
-		PreferTokens: []string{"table", "slot", "dine", "guest", "party"},
+		MustAny:      []string{"book", "booking", "reserve", "reservation"},
+		PreferTokens: []string{"table", "slot", "dine", "dineout", "dinein", "guest", "party"},
 		AvoidTokens:  []string{"search", "list", "availability", "cancel"},
+		RequireWrite: true,
 	},
 	CapCheckout: {
 		ExactNames:   []string{"place_order", "checkout", "create_order", "confirm_order", "submit_checkout"},
-		MustAny:      []string{"checkout", "place", "create_order", "submit_order", "pay"},
+		MustAny:      []string{"checkout", "place", "submit", "confirm", "pay"},
 		PreferTokens: []string{"order", "checkout", "place", "confirm", "payment"},
-		AvoidTokens:  []string{"list", "history", "track", "status", "cart_view"},
+		AvoidTokens:  []string{"view", "list", "history", "track", "status", "get"},
+		RequireWrite: true,
 	},
 	CapOrdersList: {
 		ExactNames:   []string{"get_orders", "list_orders", "order_history", "active_orders", "recent_orders"},
-		MustAny:      []string{"order", "orders", "booking", "bookings"},
+		MustAny:      []string{"order", "booking"},
 		PreferTokens: []string{"list", "get", "history", "recent", "active", "past"},
 		AvoidTokens:  []string{"create", "place", "checkout", "cancel"},
+		RequireRead:  true,
 	},
 	CapOrderTrack: {
 		ExactNames:   []string{"track_order", "get_order_status", "order_tracking"},
-		MustAny:      []string{"track", "status"},
+		MustAny:      []string{"track", "tracking", "status"},
 		PreferTokens: []string{"order", "delivery", "eta", "live"},
 		AvoidTokens:  []string{"create", "place", "checkout"},
+		RequireRead:  true,
 	},
 	CapAddressesList: {
 		ExactNames:   []string{"get_addresses", "list_addresses", "saved_addresses", "user_addresses"},
-		MustAny:      []string{"address", "addresses", "location"},
+		MustAny:      []string{"address", "location"},
 		PreferTokens: []string{"get", "list", "saved", "user", "delivery"},
 		AvoidTokens:  []string{"search", "autocomplete"},
+		RequireRead:  true,
 	},
 	CapLocationSearch: {
 		ExactNames:   []string{"search_location", "resolve_location", "geocode_location"},
 		MustAny:      []string{"location", "area", "pincode", "geocode"},
 		PreferTokens: []string{"search", "find", "resolve", "set"},
 		AvoidTokens:  []string{"saved", "user"},
+		RequireRead:  true,
 	},
+}
+
+// IsReadOnlyCapability reports whether cap is a safe read-only intent (eligible for transparent session-reconnect retry).
+func IsReadOnlyCapability(cap Capability) bool {
+	return defaultCapabilityRules[cap].RequireRead
 }
 
 // ResolveTool picks the best matching discovered upstream tool for a capability,
@@ -180,6 +204,10 @@ func ResolveTool(tools []DiscoveredTool, cap Capability, aliases map[Capability]
 	bestScore := 0
 	var best DiscoveredTool
 	for _, t := range tools {
+		// Never resolve an explicitly read-only tool for a mutating capability.
+		if rule.RequireWrite && t.ReadOnly {
+			continue
+		}
 		nameTokens := tokenize(t.Name)
 		descTokens := tokenize(t.Description)
 		propTokens := make([]string, 0, len(t.Properties))
@@ -202,6 +230,9 @@ func ResolveTool(tools []DiscoveredTool, cap Capability, aliases map[Capability]
 		}
 
 		score := 1
+		if rule.RequireRead && t.ReadOnly {
+			score += 5
+		}
 		for _, p := range rule.PreferTokens {
 			if hasToken(nameTokens, p) {
 				score += 10
@@ -338,9 +369,21 @@ func tokenize(s string) []string {
 
 func hasToken(tokens []string, needle string) bool {
 	needle = strings.ToLower(needle)
+	if needle == "" {
+		return false
+	}
+	var pluralIES string
+	if len(needle) >= 4 && strings.HasSuffix(needle, "y") {
+		pluralIES = needle[:len(needle)-1] + "ies"
+	}
 	for _, t := range tokens {
-		if t == needle || strings.HasPrefix(t, needle) {
+		if t == needle {
 			return true
+		}
+		if len(needle) >= 4 {
+			if t == needle+"s" || t == needle+"es" || (pluralIES != "" && t == pluralIES) {
+				return true
+			}
 		}
 	}
 	return false
