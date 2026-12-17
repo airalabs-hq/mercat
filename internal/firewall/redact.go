@@ -7,7 +7,7 @@ import (
 
 var (
 	otpPhraseRe     = regexp.MustCompile(`(?i)\b(otp|verification\s*code|(?:upi|atm|card|debit|credit|wallet|security|m|t)[\s_-]*pin|passcode|cvv|cvc)\s*(?:is|:|=|-)?\s*([0-9]{3,8})\b`)
-	bearerTokenRe   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-]{12,}`)
+	bearerTokenRe   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=:~]{12,}`)
 	mercatConfirmRe = regexp.MustCompile(`\bmconf_[0-9a-fA-F]{12,}\b`)
 	mercatDaemonRe  = regexp.MustCompile(`\bmcr_(?:ro_)?[0-9a-fA-F]{24,}\b`)
 	cardPanCandRe   = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
@@ -19,18 +19,66 @@ func RedactSensitive(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return s
 	}
-	out := otpPhraseRe.ReplaceAllString(s, "$1 [REDACTED_OTP]")
-	out = bearerTokenRe.ReplaceAllString(out, "Bearer [REDACTED_TOKEN]")
-	out = mercatConfirmRe.ReplaceAllString(out, "[REDACTED_CONFIRMATION]")
-	out = mercatDaemonRe.ReplaceAllString(out, "[REDACTED_TOKEN]")
-	out = cardPanCandRe.ReplaceAllStringFunc(out, func(match string) string {
-		digits := stripNonDigits(match)
-		if len(digits) >= 13 && len(digits) <= 19 && passesLuhn(digits) {
-			return "[REDACTED_CARD]"
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			digits++
 		}
-		return match
-	})
+	}
+	out := s
+	if digits >= 3 {
+		out = otpPhraseRe.ReplaceAllString(out, "$1 [REDACTED_OTP]")
+	}
+	if containsFoldASCII(out, "bearer") {
+		out = bearerTokenRe.ReplaceAllString(out, "Bearer [REDACTED_TOKEN]")
+	}
+	if strings.Contains(out, "mconf_") {
+		out = mercatConfirmRe.ReplaceAllString(out, "[REDACTED_CONFIRMATION]")
+	}
+	if strings.Contains(out, "mcr_") {
+		out = mercatDaemonRe.ReplaceAllString(out, "[REDACTED_TOKEN]")
+	}
+	if digits >= 13 {
+		out = cardPanCandRe.ReplaceAllStringFunc(out, func(match string) string {
+			d := stripNonDigits(match)
+			if len(d) >= 13 && len(d) <= 19 && passesLuhn(d) {
+				return "[REDACTED_CARD]"
+			}
+			return match
+		})
+	}
 	return out
+}
+
+func containsFoldASCII(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first - 'a' + 'A'
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func stripNonDigits(s string) string {
