@@ -45,6 +45,22 @@ func NewEmptyManager() *Manager {
 // Vault returns the OAuth vault backing this provider manager (may be nil for mock managers).
 func (m *Manager) Vault() *oauth.Vault { return m.vault }
 
+// Close releases any persistent upstream MCP sessions held by registered providers.
+func (m *Manager) Close() error {
+	m.mu.RLock()
+	ps := make([]Provider, 0, len(m.providers))
+	for _, p := range m.providers {
+		ps = append(ps, p)
+	}
+	m.mu.RUnlock()
+	for _, p := range ps {
+		if c, ok := p.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
+	}
+	return nil
+}
+
 // Register adds or replaces a provider in the registry.
 func (m *Manager) Register(p Provider) {
 	meta := p.Meta(context.Background())
