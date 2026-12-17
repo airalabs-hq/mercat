@@ -1,7 +1,11 @@
 package firewall_test
 
 import (
+	"encoding/json"
 	"errors"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -327,5 +331,167 @@ func TestConcurrentSingleUseTokenRace(t *testing.T) {
 
 	if okCount.Load() != 1 || replayCount.Load() != workers-1 {
 		t.Fatalf("expected exactly 1 success and %d replays, got ok=%d replay=%d", workers-1, okCount.Load(), replayCount.Load())
+	}
+}
+
+func TestCorruptPolicyFailsClosedNaNInfBlockedAndAuditRedaction(t *testing.T) {
+	// 1. Corrupt firewall.json MUST fail closed on Open rather than silently unlocking/resetting.
+	corruptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corruptDir, "firewall.json"), []byte(`{"policy": {broken`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := firewall.Open(corruptDir); err == nil {
+		t.Fatalf("expected corrupt firewall.json to fail closed on Open")
+	}
+
+	// 2. checkout_mode="locked" without lock_all=true in disk JSON must still enforce LockAll=true.
+	lockedDir := t.TempDir()
+	rawLocked, _ := json.Marshal(map[string]any{
+		"policy": map[string]any{"checkout_mode": "locked", "lock_all": false, "max_spend_inr": 500},
+	})
+	if err := os.WriteFile(filepath.Join(lockedDir, "firewall.json"), rawLocked, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockedEng, err := firewall.Open(lockedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lockedEng.Policy().LockAll {
+		t.Fatalf("expected checkout_mode=locked to force LockAll=true")
+	}
+
+	// 3. NaN, +Inf, -Inf, negative amounts MUST be rejected across all monetary entry points.
+	dir := t.TempDir()
+	eng, err := firewall.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -10, 0} {
+		if err := eng.SetMaxSpendINR(bad); err == nil {
+			t.Fatalf("expected SetMaxSpendINR(%v) to fail", bad)
+		}
+	}
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1} {
+		if _, err := eng.CreateChallenge(firewall.ApprovalChallenge{
+			Kind: "checkout", ProviderID: "swiggy_food", QuotedTotalINR: bad,
+		}); err == nil {
+			t.Fatalf("expected CreateChallenge(%v) to fail", bad)
+		}
+		if _, err := eng.MintToken("swiggy_food", "checkout", bad, "", time.Minute); err == nil {
+			t.Fatalf("expected MintToken(%v) to fail", bad)
+		}
+		if err := eng.AuthorizeAndConsume("checkout", "swiggy_food", "mconf_x", bad, "", ""); err == nil {
+			t.Fatalf("expected AuthorizeAndConsume(%v) to fail", bad)
+		}
+	}
+
+	// 4. Blocked provider MUST fail MintToken and ApproveChallenge; UnblockProvider restores access.
+	ch, err := eng.CreateChallenge(firewall.ApprovalChallenge{
+		Kind: "checkout", ProviderID: "zomato", QuotedTotalINR: 300,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.BlockProvider("zomato"); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.IsProviderBlocked("zomato") || !eng.BlockedProviderMap()["zomato"] {
+		t.Fatalf("expected zomato blocked")
+	}
+	var de *firewall.DeniedError
+	if _, err := eng.MintToken("zomato", "checkout", 300, "", time.Minute); !errors.As(err, &de) || de.Code != "PROVIDER_BLOCKED" {
+		t.Fatalf("expected MintToken blocked for blocked provider, got %v", err)
+	}
+	if _, err := eng.ApproveChallenge(ch.ID, 300, "cli", time.Minute); !errors.As(err, &de) || de.Code != "PROVIDER_BLOCKED" {
+		t.Fatalf("expected ApproveChallenge blocked for blocked provider, got %v", err)
+	}
+	if err := eng.UnblockProvider("zomato"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ApproveChallenge(ch.ID, math.NaN(), "cli", time.Minute); err == nil {
+		t.Fatalf("expected ApproveChallenge(NaN) to fail")
+	}
+
+	// 5. AllowAddress, CheckAddress, RemoveAddress, and Snapshot consistency.
+	if err := eng.AllowAddress("Home"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.CheckAddress("Home", "12 Indiranagar"); err != nil {
+		t.Fatalf("expected Home address allowed, got %v", err)
+	}
+	if err := eng.RemoveAddress("Home"); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.Policy().AllowedAddresses) != 0 {
+		t.Fatalf("expected allowed addresses empty after RemoveAddress")
+	}
+	pol, pending, active := eng.Snapshot()
+	if pol.MaxSpendINR != 1000 || len(pending) != 1 || active != 0 {
+		t.Fatalf("unexpected Snapshot: pol=%+v pending=%d active=%d", pol, len(pending), active)
+	}
+
+	// 6. Audit log MUST redact sensitive OTP / Bearer / Base64 Bearer tokens from Address and Reason.
+	base64Bearer := "Bearer dGVzdC90b2tlbisxMjM0NTY=:xyz=="
+	if out := firewall.RedactSensitive(base64Bearer); strings.Contains(out, "dGVzdC") || strings.Contains(out, "xyz==") {
+		t.Fatalf("expected base64/colon Bearer token fully redacted, got %q", out)
+	}
+	_, _ = eng.CreateChallenge(firewall.ApprovalChallenge{
+		Kind: "checkout", ProviderID: "swiggy_food", QuotedTotalINR: 200,
+		AddressTag: "Home", AddressText: "OTP is 654321 " + base64Bearer,
+	})
+	auditRaw, err := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(auditRaw), "654321") || strings.Contains(string(auditRaw), "dGVzdC") {
+		t.Fatalf("expected audit.jsonl to redact sensitive data, got: %s", string(auditRaw))
+	}
+	entries := eng.ReadAudit(5)
+	if len(entries) == 0 {
+		t.Fatalf("expected audit entries readable via ReadAudit")
+	}
+}
+
+func TestPartialOrLegacyFirewallJSONFailsClosed(t *testing.T) {
+	// 1. Partial firewall.json omitting require_human_token & setting max_spend_inr: 0 MUST fail closed!
+	dir1 := t.TempDir()
+	raw1 := []byte(`{"policy":{"checkout_mode":"confirm_required","max_spend_inr":0}}`)
+	if err := os.WriteFile(filepath.Join(dir1, "firewall.json"), raw1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng1, err := firewall.Open(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol1 := eng1.Policy()
+	if !pol1.RequireHumanToken || pol1.MaxSpendINR != firewall.DefaultPolicy().MaxSpendINR {
+		t.Fatalf("expected omitted require_human_token=true and max_spend_inr reset to default, got %+v", pol1)
+	}
+	var de *firewall.DeniedError
+	if err := eng1.AuthorizeAndConsume("checkout", "swiggy_food", "", 300, "Home", "Indiranagar"); !errors.As(err, &de) || de.Code != "CONFIRMATION_REQUIRED" {
+		t.Fatalf("expected partial config to still require confirmation token, got %v", err)
+	}
+	if _, err := eng1.CreateChallenge(firewall.ApprovalChallenge{
+		Kind: "checkout", ProviderID: "swiggy_food", QuotedTotalINR: 1500,
+	}); !errors.As(err, &de) || de.Code != "SPEND_CAP_EXCEEDED" {
+		t.Fatalf("expected max_spend_inr=0 in disk file to fall back to default cap and block ₹1500, got %v", err)
+	}
+
+	// 2. Unrecognized checkout_mode ("auto_all" / typo) MUST fail closed to confirm_required with RequireHumanToken=true!
+	dir2 := t.TempDir()
+	raw2 := []byte(`{"policy":{"checkout_mode":"auto_all","require_human_token":false,"max_spend_inr":500}}`)
+	if err := os.WriteFile(filepath.Join(dir2, "firewall.json"), raw2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng2, err := firewall.Open(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol2 := eng2.Policy()
+	if pol2.CheckoutMode != "confirm_required" || !pol2.RequireHumanToken {
+		t.Fatalf("expected unknown checkout_mode normalized fail-closed, got %+v", pol2)
+	}
+	if err := eng2.AuthorizeAndConsume("checkout", "swiggy_food", "", 200, "Home", "Indiranagar"); !errors.As(err, &de) || de.Code != "CONFIRMATION_REQUIRED" {
+		t.Fatalf("expected unknown mode to enforce confirmation token, got %v", err)
 	}
 }
