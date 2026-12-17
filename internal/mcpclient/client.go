@@ -3,10 +3,12 @@ package mcpclient
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -150,7 +152,14 @@ type CallOutcome struct {
 	IsToolError bool
 }
 
-// Client is a dynamic Streamable HTTP MCP client backed by OAuth vault + SchemaCache.
+type pooledSession struct {
+	sess    *sdkmcp.ClientSession
+	refs    int
+	retired bool
+	tokenFP string
+}
+
+// Client is a dynamic Streamable HTTP MCP client backed by OAuth vault + SchemaCache + refcounted persistent session reuse.
 type Client struct {
 	ProviderID string
 	Endpoint   string
@@ -161,6 +170,16 @@ type Client struct {
 	Aliases    map[Capability][]string
 
 	discoverMu sync.Mutex
+
+	sessMu      sync.Mutex
+	sess        *pooledSession
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+
+	resolveMu     sync.RWMutex
+	resolvedStamp time.Time
+	resolved      map[Capability]DiscoveredTool
 }
 
 // ClientOptions configures optional static/unauthenticated adapter transport behavior.
@@ -188,6 +207,7 @@ func NewClientWithOptions(providerID, endpoint, issuer string, opts ClientOption
 			baseTransport = http.DefaultTransport
 		}
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	rt := &oauth.BearerTransport{
 		Base:         baseTransport,
 		Vault:        vault,
@@ -198,17 +218,69 @@ func NewClientWithOptions(providerID, endpoint, issuer string, opts ClientOption
 		StaticToken:  opts.StaticToken,
 		AuthHint:     opts.AuthHint,
 	}
-	hc := &http.Client{Timeout: 20 * time.Second, Transport: rt}
-	rt.HTTPClient = &http.Client{Timeout: 12 * time.Second, Transport: baseTransport}
+	closeRT := &closeAwareRoundTripper{base: rt, closeCtx: closeCtx}
+	hc := &http.Client{Timeout: 20 * time.Second, Transport: closeRT}
+	rt.HTTPClient = &http.Client{Timeout: 12 * time.Second, Transport: &closeAwareRoundTripper{base: baseTransport, closeCtx: closeCtx}}
 	return &Client{
-		ProviderID: providerID,
-		Endpoint:   endpoint,
-		Issuer:     issuer,
-		Vault:      vault,
-		Cache:      cache,
-		HTTPClient: hc,
-		Aliases:    aliases,
+		ProviderID:  providerID,
+		Endpoint:    endpoint,
+		Issuer:      issuer,
+		Vault:       vault,
+		Cache:       cache,
+		HTTPClient:  hc,
+		Aliases:     aliases,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}
+}
+
+type closeAwareRoundTripper struct {
+	base     http.RoundTripper
+	closeCtx context.Context
+}
+
+func (t *closeAwareRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.closeCtx == nil {
+		return t.base.RoundTrip(req)
+	}
+	if err := t.closeCtx.Err(); err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithCancel(req.Context())
+	stop := context.AfterFunc(t.closeCtx, cancel)
+	resp, err := t.base.RoundTrip(req.Clone(reqCtx))
+	if err != nil {
+		stop()
+		cancel()
+		return nil, err
+	}
+	if resp != nil && resp.Body != nil {
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, stop: stop, cancel: cancel}
+	} else {
+		stop()
+		cancel()
+	}
+	return resp, nil
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	once   sync.Once
+	stop   func() bool
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(func() {
+		if b.stop != nil {
+			b.stop()
+		}
+		if b.cancel != nil {
+			b.cancel()
+		}
+	})
+	return err
 }
 
 func (c *Client) connect(ctx context.Context) (*sdkmcp.ClientSession, error) {
@@ -220,20 +292,192 @@ func (c *Client) connect(ctx context.Context) (*sdkmcp.ClientSession, error) {
 	}, nil)
 }
 
+func (c *Client) currentTokenFP() string {
+	if c.Vault == nil {
+		return ""
+	}
+	tok, ok := c.Vault.GetToken(c.ProviderID, c.Issuer)
+	if !ok || strings.TrimSpace(tok.AccessToken) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tok.AccessToken))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (c *Client) acquireSession(ctx context.Context) (*pooledSession, bool, error) {
+	curFP := c.currentTokenFP()
+
+	c.sessMu.Lock()
+	if c.closed {
+		c.sessMu.Unlock()
+		return nil, false, errors.New("mcpclient: client closed")
+	}
+	if c.closeCtx == nil {
+		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
+	}
+	closeCtx := c.closeCtx
+	var staleToClose *sdkmcp.ClientSession
+	if c.sess != nil {
+		if c.sess.tokenFP == curFP {
+			ps := c.sess
+			ps.refs++
+			c.sessMu.Unlock()
+			return ps, true, nil
+		}
+		// Access token changed (e.g. account switch or external CLI re-auth): detach old session safely.
+		old := c.sess
+		c.sess = nil
+		old.retired = true
+		if old.refs <= 0 {
+			staleToClose = old.sess
+		}
+	}
+	c.sessMu.Unlock()
+
+	if staleToClose != nil {
+		_ = staleToClose.Close()
+	}
+
+	// Dial completely outside sessMu so slow upstreams never block Close() or concurrent operations.
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	stopWatch := context.AfterFunc(closeCtx, dialCancel)
+	rawSess, err := c.connect(dialCtx)
+	stopWatch()
+	dialCancel()
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Re-read token fingerprint after connect in case BearerTransport refreshed an expired token during handshake.
+	finalFP := c.currentTokenFP()
+
+	c.sessMu.Lock()
+	if c.closed {
+		c.sessMu.Unlock()
+		_ = rawSess.Close()
+		return nil, false, errors.New("mcpclient: client closed")
+	}
+	if c.sess != nil && c.sess.tokenFP == finalFP {
+		existing := c.sess
+		existing.refs++
+		c.sessMu.Unlock()
+		_ = rawSess.Close()
+		return existing, true, nil
+	}
+	var replaceClose *sdkmcp.ClientSession
+	if c.sess != nil {
+		old := c.sess
+		old.retired = true
+		if old.refs <= 0 {
+			replaceClose = old.sess
+		}
+	}
+	ps := &pooledSession{sess: rawSess, refs: 1, tokenFP: finalFP}
+	c.sess = ps
+	c.sessMu.Unlock()
+
+	if replaceClose != nil {
+		_ = replaceClose.Close()
+	}
+	return ps, false, nil
+}
+
+func (c *Client) releaseSession(ps *pooledSession, invalidate bool) {
+	if ps == nil {
+		return
+	}
+	c.sessMu.Lock()
+	ps.refs--
+	if invalidate {
+		ps.retired = true
+		if c.sess == ps {
+			c.sess = nil
+		}
+	}
+	shouldClose := ps.retired && ps.refs <= 0
+	c.sessMu.Unlock()
+
+	if shouldClose {
+		_ = ps.sess.Close()
+	}
+}
+
+// ResetSession detaches any pooled upstream session (e.g. after OAuth re-authentication)
+// without aborting in-flight RPCs on the previous session.
+func (c *Client) ResetSession() {
+	c.sessMu.Lock()
+	old := c.sess
+	c.sess = nil
+	var closeNow *sdkmcp.ClientSession
+	if old != nil {
+		old.retired = true
+		if old.refs <= 0 {
+			closeNow = old.sess
+		}
+	}
+	c.sessMu.Unlock()
+	if closeNow != nil {
+		_ = closeNow.Close()
+	}
+	c.clearResolvedCache()
+}
+
+// Close cancels any in-progress upstream handshakes and closes any pooled MCP session without blocking on dials.
+func (c *Client) Close() error {
+	c.sessMu.Lock()
+	c.closed = true
+	cancel := c.closeCancel
+	old := c.sess
+	c.sess = nil
+	if old != nil {
+		old.retired = true
+	}
+	c.sessMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if old != nil {
+		return old.sess.Close()
+	}
+	return nil
+}
+
+func (c *Client) clearResolvedCache() {
+	c.resolveMu.Lock()
+	c.resolved = nil
+	c.resolvedStamp = time.Time{}
+	c.resolveMu.Unlock()
+}
+
 // Discover connects to the upstream MCP server, negotiates capabilities, lists tools, and updates the cache.
 func (c *Client) Discover(ctx context.Context) (CachedProviderSchema, error) {
 	cCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	sess, err := c.connect(cCtx)
+	ps, reused, err := c.acquireSession(cCtx)
 	if err != nil {
 		return CachedProviderSchema{}, err
 	}
-	defer func() { _ = sess.Close() }()
 
-	res, err := sess.ListTools(cCtx, nil)
+	res, err := ps.sess.ListTools(cCtx, nil)
+	if err != nil && reused && cCtx.Err() == nil {
+		var authErr *oauth.AuthRequiredError
+		if !errors.As(err, &authErr) {
+			c.releaseSession(ps, true)
+			ps, _, err = c.acquireSession(cCtx)
+			if err != nil {
+				return CachedProviderSchema{}, err
+			}
+			res, err = ps.sess.ListTools(cCtx, nil)
+		}
+	}
 	if err != nil {
+		c.releaseSession(ps, true)
 		return CachedProviderSchema{}, fmt.Errorf("%s tools/list: %w", c.ProviderID, err)
 	}
+	initRes := ps.sess.InitializeResult()
+	c.releaseSession(ps, false)
+
 	tools := make([]DiscoveredTool, 0, len(res.Tools))
 	for _, t := range res.Tools {
 		tools = append(tools, parseDiscoveredTool(t))
@@ -244,22 +488,28 @@ func (c *Client) Discover(ctx context.Context) (CachedProviderSchema, error) {
 		Tools:        tools,
 		DiscoveredAt: time.Now().UTC(),
 	}
-	if initRes := sess.InitializeResult(); initRes != nil && initRes.ServerInfo != nil {
+	if initRes != nil && initRes.ServerInfo != nil {
 		entry.ServerName = initRes.ServerInfo.Name
 		entry.ServerVersion = initRes.ServerInfo.Version
 	}
 	if c.Cache != nil {
 		_ = c.Cache.Put(entry)
 	}
+	c.clearResolvedCache()
 	return entry, nil
 }
 
 // EnsureTools returns cached tools or discovers them live if cache is empty or stale (> 15m).
 // Serializes discovery per provider to avoid concurrent thundering-herd tools/list storms during fan-out.
 func (c *Client) EnsureTools(ctx context.Context, forceRefresh bool) ([]DiscoveredTool, error) {
+	tools, _, err := c.ensureToolsStamped(ctx, forceRefresh)
+	return tools, err
+}
+
+func (c *Client) ensureToolsStamped(ctx context.Context, forceRefresh bool) ([]DiscoveredTool, time.Time, error) {
 	if !forceRefresh && c.Cache != nil {
 		if entry, ok := c.Cache.Get(c.ProviderID); ok && len(entry.Tools) > 0 && time.Since(entry.DiscoveredAt) < 15*time.Minute {
-			return entry.Tools, nil
+			return entry.Tools, entry.DiscoveredAt, nil
 		}
 	}
 	c.discoverMu.Lock()
@@ -267,7 +517,7 @@ func (c *Client) EnsureTools(ctx context.Context, forceRefresh bool) ([]Discover
 	// Double-check after acquiring lock in case a concurrent caller already populated the cache.
 	if !forceRefresh && c.Cache != nil {
 		if entry, ok := c.Cache.Get(c.ProviderID); ok && len(entry.Tools) > 0 && time.Since(entry.DiscoveredAt) < 15*time.Minute {
-			return entry.Tools, nil
+			return entry.Tools, entry.DiscoveredAt, nil
 		}
 	}
 	entry, err := c.Discover(ctx)
@@ -275,28 +525,52 @@ func (c *Client) EnsureTools(ctx context.Context, forceRefresh bool) ([]Discover
 		// Never mask authentication/401 failures behind stale cached schemas.
 		var authErr *oauth.AuthRequiredError
 		if errors.As(err, &authErr) {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		if c.Cache != nil {
 			if fallback, ok := c.Cache.Get(c.ProviderID); ok && len(fallback.Tools) > 0 {
-				return fallback.Tools, nil
+				return fallback.Tools, fallback.DiscoveredAt, nil
 			}
 		}
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	return entry.Tools, nil
+	return entry.Tools, entry.DiscoveredAt, nil
+}
+
+func (c *Client) resolveCached(tools []DiscoveredTool, stamp time.Time, cap Capability) (DiscoveredTool, bool) {
+	if !stamp.IsZero() {
+		c.resolveMu.RLock()
+		if c.resolvedStamp.Equal(stamp) && c.resolved != nil {
+			if t, ok := c.resolved[cap]; ok {
+				c.resolveMu.RUnlock()
+				return t, true
+			}
+		}
+		c.resolveMu.RUnlock()
+	}
+	tool, ok := ResolveTool(tools, cap, c.Aliases)
+	if ok && !stamp.IsZero() {
+		c.resolveMu.Lock()
+		if !c.resolvedStamp.Equal(stamp) || c.resolved == nil {
+			c.resolved = make(map[Capability]DiscoveredTool, 8)
+			c.resolvedStamp = stamp
+		}
+		c.resolved[cap] = tool
+		c.resolveMu.Unlock()
+	}
+	return tool, ok
 }
 
 // CallCapability resolves the matching upstream tool dynamically, translates canonical args, and executes it.
 func (c *Client) CallCapability(ctx context.Context, cap Capability, canonicalArgs map[string]any) (CallOutcome, error) {
-	tools, err := c.EnsureTools(ctx, false)
+	tools, stamp, err := c.ensureToolsStamped(ctx, false)
 	if err != nil {
 		return CallOutcome{}, err
 	}
-	tool, ok := ResolveTool(tools, cap, c.Aliases)
+	tool, ok := c.resolveCached(tools, stamp, cap)
 	if !ok {
 		// Refresh once in case upstream added or renamed tools since last discovery.
-		refreshed, rErr := c.EnsureTools(ctx, true)
+		refreshed, rStamp, rErr := c.ensureToolsStamped(ctx, true)
 		if rErr != nil {
 			var authErr *oauth.AuthRequiredError
 			if errors.As(rErr, &authErr) {
@@ -304,7 +578,8 @@ func (c *Client) CallCapability(ctx context.Context, cap Capability, canonicalAr
 			}
 		} else {
 			tools = refreshed
-			tool, ok = ResolveTool(tools, cap, c.Aliases)
+			stamp = rStamp
+			tool, ok = c.resolveCached(tools, stamp, cap)
 		}
 	}
 	if !ok {
@@ -312,28 +587,45 @@ func (c *Client) CallCapability(ctx context.Context, cap Capability, canonicalAr
 	}
 
 	mapped := TranslateArgs(tool, canonicalArgs)
-	return c.CallExactTool(ctx, tool.Name, mapped)
+	return c.callExactTool(ctx, tool.Name, mapped, IsReadOnlyCapability(cap))
 }
 
-// CallExactTool invokes a specific upstream MCP tool name directly.
+// CallExactTool invokes a specific upstream MCP tool name directly without automatic retry on mutation failures.
 func (c *Client) CallExactTool(ctx context.Context, toolName string, args map[string]any) (CallOutcome, error) {
+	return c.callExactTool(ctx, toolName, args, false)
+}
+
+func (c *Client) callExactTool(ctx context.Context, toolName string, args map[string]any, allowReconnectRetry bool) (CallOutcome, error) {
 	cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	start := time.Now()
-	sess, err := c.connect(cCtx)
+	ps, reused, err := c.acquireSession(cCtx)
 	if err != nil {
 		return CallOutcome{}, err
 	}
-	defer func() { _ = sess.Close() }()
 
 	if args == nil {
 		args = map[string]any{}
 	}
-	res, err := sess.CallTool(cCtx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+	res, err := ps.sess.CallTool(cCtx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+	if err != nil && reused && allowReconnectRetry && cCtx.Err() == nil {
+		var authErr *oauth.AuthRequiredError
+		if !errors.As(err, &authErr) {
+			c.releaseSession(ps, true)
+			ps, _, err = c.acquireSession(cCtx)
+			if err != nil {
+				return CallOutcome{}, err
+			}
+			res, err = ps.sess.CallTool(cCtx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+		}
+	}
 	dur := time.Since(start)
 	if err != nil {
+		// Always detach errored sessions (including 401/AuthRequiredError) so stale Mcp-Session-Id never lingers.
+		c.releaseSession(ps, true)
 		return CallOutcome{}, fmt.Errorf("%s call %s: %w", c.ProviderID, toolName, err)
 	}
+	c.releaseSession(ps, false)
 	if res == nil {
 		return CallOutcome{}, errors.New("upstream returned nil CallToolResult")
 	}
