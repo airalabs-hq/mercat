@@ -1,12 +1,14 @@
 package setup
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -41,10 +43,40 @@ type Health struct {
 	OK           bool    `json:"ok"`
 	Service      string  `json:"service"`
 	Version      string  `json:"version"`
+	ProfileHash  string  `json:"profile_hash,omitempty"`
 	Connected    int     `json:"connected"`
 	Providers    int     `json:"providers"`
 	CheckoutMode string  `json:"checkout_mode"`
 	MaxSpendINR  float64 `json:"max_spend_inr"`
+}
+
+// ProfileHash returns the non-sensitive 16-hex-char fingerprint identifying a profile's data directory.
+func ProfileHash(dataDir string) string {
+	return server.ProfileHash(dataDir)
+}
+
+// ValidateLoopbackAddr rejects wildcard or non-loopback bind addresses (e.g. 0.0.0.0, :18743, LAN IPs).
+func ValidateLoopbackAddr(addr string) error {
+	trimmed := strings.TrimSpace(addr)
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid loopback bind address %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("refusing wildcard bind address %q (loopback 127.0.0.1, localhost, or ::1 required)", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid port %q in bind address %q", portStr, addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("refusing non-loopback bind address %q (use 127.0.0.1, localhost, or [::1])", addr)
+	}
+	return nil
 }
 
 type TargetResult struct {
@@ -144,7 +176,7 @@ func ListProfiles(ctx context.Context, baseDir string) ([]ProfileInfo, error) {
 		pi := ProfileInfo{Name: name, DataDir: dir, CheckoutMode: "stopped"}
 		if m, err := ReadDaemonMeta(dir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
 			pi.BindAddr = strings.TrimSpace(m.BindAddr)
-			if h, hErr := CheckHealth(ctx, "http://"+pi.BindAddr); hErr == nil {
+			if h, hErr := CheckHealthForDir(ctx, "http://"+pi.BindAddr, dir); hErr == nil {
 				pi.Running = true
 				pi.Connected = h.Connected
 				pi.Providers = h.Providers
@@ -190,14 +222,17 @@ func LoadConfig(dataDir, bindAddr string) (*Config, error) {
 			bindAddr = DefaultBindAddr
 		}
 	}
+	if err := ValidateLoopbackAddr(bindAddr); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
 	cfg := &Config{DataDir: dataDir, BindAddr: bindAddr, ExplicitAddr: explicit}
 	if !explicit {
-		if m, err := ReadDaemonMeta(dataDir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
+		if m, err := ReadDaemonMeta(dataDir); err == nil && strings.TrimSpace(m.BindAddr) != "" && ValidateLoopbackAddr(m.BindAddr) == nil {
 			cfg.BindAddr = strings.TrimSpace(m.BindAddr)
-		} else if savedAddr := readSavedBindAddr(dataDir); savedAddr != "" {
+		} else if savedAddr := readSavedBindAddr(dataDir); savedAddr != "" && ValidateLoopbackAddr(savedAddr) == nil {
 			cfg.BindAddr = savedAddr
 		}
 	}
@@ -315,13 +350,26 @@ func CheckHealth(ctx context.Context, baseURL string) (*Health, error) {
 		return nil, fmt.Errorf("healthz HTTP %d", resp.StatusCode)
 	}
 	var h Health
-	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&h); err != nil {
 		return nil, err
 	}
 	if !h.OK || h.Service != "mercat" {
 		return nil, fmt.Errorf("non-mercat service at %s", baseURL)
 	}
 	return &h, nil
+}
+
+// CheckHealthForDir verifies that a healthy mercat daemon is listening at baseURL AND belongs to dataDir's profile.
+func CheckHealthForDir(ctx context.Context, baseURL, dataDir string) (*Health, error) {
+	h, err := CheckHealth(ctx, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	want := ProfileHash(dataDir)
+	if want != "" && h.ProfileHash != "" && h.ProfileHash != want {
+		return nil, fmt.Errorf("mercat daemon at %s belongs to a different profile", baseURL)
+	}
+	return h, nil
 }
 
 func PickAvailableLoopbackAddr(addr string) (string, error) {
@@ -407,12 +455,12 @@ func StopDaemon(ctx context.Context, dataDir, bindAddr string) (string, error) {
 	if mErr == nil && strings.TrimSpace(m.BindAddr) != "" {
 		baseURL = "http://" + strings.TrimSpace(m.BindAddr)
 	}
-	if _, hErr := CheckHealth(ctx, baseURL); hErr != nil {
+	if _, hErr := CheckHealthForDir(ctx, baseURL, dataDir); hErr != nil {
 		if mErr == nil {
 			RemoveDaemonMetaIfSelf(dataDir, m.PID)
-			return fmt.Sprintf("Cleaned up stale daemon metadata (pid %d was not responding at %s)", m.PID, baseURL), nil
+			return fmt.Sprintf("Cleaned up stale daemon metadata (pid %d was not responding for this profile at %s)", m.PID, baseURL), nil
 		}
-		return "", fmt.Errorf("no running mercat daemon found at %s", baseURL)
+		return "", fmt.Errorf("no running mercat daemon found for this profile at %s", baseURL)
 	}
 
 	// 1. Prefer authenticated HTTP /shutdown (works identically on macOS, Linux, and Windows).
@@ -428,7 +476,7 @@ func StopDaemon(ctx context.Context, dataDir, bindAddr string) (string, error) {
 	if shutErr == nil {
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, hErr := CheckHealth(ctx, baseURL); hErr != nil {
+			if _, hErr := CheckHealthForDir(ctx, baseURL, dataDir); hErr != nil {
 				if mErr == nil {
 					RemoveDaemonMetaIfSelf(dataDir, m.PID)
 					return fmt.Sprintf("Stopped mercat daemon (pid %d)", m.PID), nil
@@ -447,7 +495,7 @@ func StopDaemon(ctx context.Context, dataDir, bindAddr string) (string, error) {
 		}
 		deadline2 := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline2) {
-			if _, hErr := CheckHealth(ctx, baseURL); hErr != nil {
+			if _, hErr := CheckHealthForDir(ctx, baseURL, dataDir); hErr != nil {
 				break
 			}
 			time.Sleep(40 * time.Millisecond)
@@ -459,8 +507,11 @@ func StopDaemon(ctx context.Context, dataDir, bindAddr string) (string, error) {
 }
 
 func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Health, bool, error) {
-	// Fast path without lock when daemon is already healthy and version-matched.
-	if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil && (h.Version == "" || h.Version == version.Version) {
+	if err := ValidateLoopbackAddr(cfg.BindAddr); err != nil {
+		return nil, false, err
+	}
+	// Fast path without lock when this profile's daemon is already healthy and version-matched.
+	if h, err := CheckHealthForDir(ctx, cfg.BaseURL(), cfg.DataDir); err == nil && (h.Version == "" || h.Version == version.Version) {
 		return h, false, nil
 	}
 	var (
@@ -470,11 +521,11 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 	err := filelock.WithLock(filepath.Join(cfg.DataDir, "daemon.lock"), func() error {
 		// Re-check inside lock so concurrent stdio hosts never spawn duplicate daemons.
 		if !cfg.ExplicitAddr {
-			if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && strings.TrimSpace(m.BindAddr) != "" {
+			if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && strings.TrimSpace(m.BindAddr) != "" && ValidateLoopbackAddr(m.BindAddr) == nil {
 				cfg.BindAddr = strings.TrimSpace(m.BindAddr)
 			}
 		}
-		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+		if h, err := CheckHealthForDir(ctx, cfg.BaseURL(), cfg.DataDir); err == nil {
 			if h.Version == "" || h.Version == version.Version {
 				health = h
 				return nil
@@ -491,7 +542,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 				stopped := false
 				if shutErr == nil {
 					for time.Now().Before(stopDeadline) {
-						if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
+						if _, hErr := CheckHealthForDir(ctx, cfg.BaseURL(), cfg.DataDir); hErr != nil {
 							stopped = true
 							break
 						}
@@ -503,7 +554,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 						_ = terminateProcess(m.PID)
 						fbDeadline := time.Now().Add(1500 * time.Millisecond)
 						for time.Now().Before(fbDeadline) {
-							if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
+							if _, hErr := CheckHealthForDir(ctx, cfg.BaseURL(), cfg.DataDir); hErr != nil {
 								break
 							}
 							time.Sleep(40 * time.Millisecond)
@@ -513,11 +564,13 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 			}
 		}
 		if !cfg.ExplicitAddr {
-			if picked, err := PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
-				cfg.BindAddr = picked
-				if picked != DefaultBindAddr {
-					_ = SaveBindAddr(cfg.DataDir, picked)
-				}
+			picked, pErr := PickAvailableLoopbackAddr(cfg.BindAddr)
+			if pErr != nil {
+				return fmt.Errorf("pick loopback bind address: %w", pErr)
+			}
+			cfg.BindAddr = picked
+			if picked != DefaultBindAddr {
+				_ = SaveBindAddr(cfg.DataDir, picked)
 			}
 		} else if !isAddrFree(cfg.BindAddr) {
 			return fmt.Errorf("address %s is already in use", cfg.BindAddr)
@@ -555,7 +608,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+			if h, err := CheckHealthForDir(ctx, cfg.BaseURL(), cfg.DataDir); err == nil {
 				health = h
 				return nil
 			}
@@ -903,14 +956,8 @@ func upsertGooseYAML(path, serverName, profile, exePath, token string) error {
 	if raw, err := os.ReadFile(path); err == nil {
 		existing = string(raw)
 	}
-	if start := strings.Index(existing, beginMarker); start != -1 {
-		if end := strings.Index(existing[start:], endMarker); end != -1 {
-			endIdx := start + end + len(endMarker)
-			if endIdx < len(existing) && existing[endIdx] == '\n' {
-				endIdx++
-			}
-			return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
-		}
+	if updated, ok := replaceMarkedBlock(existing, beginMarker, endMarker, block); ok {
+		return atomicWriteFile(path, []byte(updated), 0o600)
 	}
 	if idx := findYAMLTopKey(existing, "extensions:"); idx != -1 {
 		lineEnd := strings.IndexByte(existing[idx:], '\n')
@@ -945,10 +992,12 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 		return err
 	}
 	doc := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		cleaned := stripJSONC(raw)
-		if err := json.Unmarshal(cleaned, &doc); err != nil {
-			return fmt.Errorf("invalid JSON in %s: %w", path, err)
+	if raw, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		cleaned := bytes.TrimSpace(stripJSONC(raw))
+		if len(cleaned) > 0 {
+			if err := json.Unmarshal(cleaned, &doc); err != nil {
+				return fmt.Errorf("invalid JSON in %s: %w", path, err)
+			}
 		}
 	}
 	servers, _ := doc[rootKey].(map[string]any)
@@ -967,6 +1016,8 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 // stripJSONC removes // line comments, /* */ block comments (outside string literals), and trailing commas
 // so configs like Zed settings.json, VS Code mcp.json, and OpenCode opencode.json parse reliably.
 func stripJSONC(in []byte) []byte {
+	// Strip UTF-8 BOM if present (common on Windows editors).
+	in = bytes.TrimPrefix(in, []byte{0xEF, 0xBB, 0xBF})
 	// Pass 1: strip // and /* */ comments while preserving string literals verbatim.
 	noComments := make([]byte, 0, len(in))
 	inStr := false
@@ -1068,14 +1119,8 @@ func upsertCodexTOML(path, serverName, profile, exePath, token string) error {
 	if raw, err := os.ReadFile(path); err == nil {
 		existing = string(raw)
 	}
-	if start := strings.Index(existing, beginMarker); start != -1 {
-		if end := strings.Index(existing[start:], endMarker); end != -1 {
-			endIdx := start + end + len(endMarker)
-			if endIdx < len(existing) && existing[endIdx] == '\n' {
-				endIdx++
-			}
-			return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
-		}
+	if updated, ok := replaceMarkedBlock(existing, beginMarker, endMarker, block); ok {
+		return atomicWriteFile(path, []byte(updated), 0o600)
 	}
 	if existing != "" && !strings.HasSuffix(existing, "\n") {
 		existing += "\n"
@@ -1084,6 +1129,38 @@ func upsertCodexTOML(path, serverName, profile, exePath, token string) error {
 		existing += "\n"
 	}
 	return atomicWriteFile(path, []byte(existing+block), 0o600)
+}
+
+// replaceMarkedBlock replaces a block bounded by exact whole-line beginMarker and endMarker
+// so `# BEGIN mercat` never matches `# BEGIN mercat-work` across multi-profile configs.
+func replaceMarkedBlock(existing, beginMarker, endMarker, replacement string) (string, bool) {
+	offset := 0
+	startIdx := -1
+	for offset <= len(existing) {
+		nl := strings.IndexByte(existing[offset:], '\n')
+		var lineEnd, nextOffset int
+		if nl == -1 {
+			lineEnd = len(existing)
+			nextOffset = len(existing) + 1
+		} else {
+			lineEnd = offset + nl
+			nextOffset = lineEnd + 1
+		}
+		line := strings.TrimSuffix(existing[offset:lineEnd], "\r")
+		if startIdx == -1 {
+			if line == beginMarker {
+				startIdx = offset
+			}
+		} else if line == endMarker {
+			endIdx := lineEnd
+			if nl != -1 {
+				endIdx = nextOffset
+			}
+			return existing[:startIdx] + replacement + existing[endIdx:], true
+		}
+		offset = nextOffset
+	}
+	return "", false
 }
 
 func fileExists(p string) bool {
