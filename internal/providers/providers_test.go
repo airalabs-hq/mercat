@@ -405,3 +405,272 @@ func TestPluggableLocalAdapterWithoutTokenAndEndpointValidation(t *testing.T) {
 		t.Fatalf("expected adapter token hint on 401 without dead-end OAuth connect command, got %v", err)
 	}
 }
+
+func TestNormalizeEdgeCasesNegativeDiscountFractionalETAEmptyCartAndAllNormalizers(t *testing.T) {
+	// 1. Negative discount (-80) subtracts ₹80 instead of adding ₹80; fractional ETA "1.5 hrs" -> 90m; negative fees clamped to 0.
+	searchRaw := map[string]any{
+		"items": []any{
+			map[string]any{
+				"id":               "it1",
+				"name":             "Paneer Tikka",
+				"price_inr":        300,
+				"delivery_fee_inr": -15,
+				"discount_inr":     -80,
+				"eta_text":         "1.5 hrs",
+			},
+		},
+	}
+	items := providers.NormalizeSearchPayload("zomato", "Zomato", providers.VerticalFood, searchRaw, 5)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(items))
+	}
+	if items[0].DeliveryFee != 0 || items[0].BestDiscount != 80 || items[0].LandedEstINR != 220 || items[0].ETAMins != 90 {
+		t.Fatalf("unexpected negative-discount / fractional-hour normalization: %+v", items[0])
+	}
+
+	// 2. NormalizeMenuPayload skips container objects with "products"/"menu" and respects vegOnly.
+	menuRaw := map[string]any{
+		"restaurant_name": "Biryani House",
+		"categories": []any{
+			map[string]any{
+				"name": "Starters Category",
+				"products": []any{
+					map[string]any{"id": "v1", "name": "Veg Kebab", "price_inr": 180, "veg": true},
+					map[string]any{"id": "nv1", "name": "Chicken 65", "price_inr": 240, "veg": false},
+				},
+			},
+		},
+	}
+	menu := providers.NormalizeMenuPayload("swiggy_food", "r1", menuRaw, true, 10)
+	if len(menu.Items) != 1 || menu.Items[0].ID != "v1" {
+		t.Fatalf("expected only veg item without container leak, got %+v", menu.Items)
+	}
+
+	// 3. NormalizeCartPayload: negative discount becomes +80, AND empty cart with ui_banners/available_coupons stays empty with TotalINR=0!
+	cartRaw := map[string]any{
+		"cart": map[string]any{
+			"cart_id":          "c_neg",
+			"item_total_inr":   400,
+			"delivery_fee_inr": 30,
+			"discount_inr":     -80,
+			"items":            []any{map[string]any{"item_id": "m1", "name": "Biryani", "qty": 1, "price_inr": 400}},
+		},
+	}
+	cs := providers.NormalizeCartPayload("swiggy_food", cartRaw)
+	if cs.DiscountINR != 80 || cs.TotalINR != 350 {
+		t.Fatalf("expected discount=80 and total=350 (400+30-80), got %+v", cs)
+	}
+	emptyCartRaw := map[string]any{
+		"cart": map[string]any{
+			"cart_id":           "c_empty",
+			"delivery_fee_inr":  25,
+			"ui_banners":        []any{map[string]any{"name": "Free delivery above ₹199", "price_inr": 199}},
+			"available_coupons": []any{map[string]any{"title": "SAVE50"}},
+		},
+	}
+	emptyCS := providers.NormalizeCartPayload("swiggy_food", emptyCartRaw)
+	if len(emptyCS.Items) != 0 || emptyCS.TotalINR != 0 {
+		t.Fatalf("expected empty cart without banner leakage or synthetic delivery total, got %+v", emptyCS)
+	}
+	// Map-keyed cart items MUST preserve deterministic sorted order across repeated calls.
+	mapCartRaw := map[string]any{
+		"cart": map[string]any{
+			"items": map[string]any{
+				"k_z": map[string]any{"item_id": "z", "name": "Zinger", "qty": 1, "price_inr": 200},
+				"k_a": map[string]any{"item_id": "a", "name": "Aloo Tikki", "qty": 1, "price_inr": 100},
+				"k_m": map[string]any{"item_id": "m", "name": "Masala Fries", "qty": 1, "price_inr": 120},
+			},
+		},
+	}
+	for i := 0; i < 10; i++ {
+		mcs := providers.NormalizeCartPayload("swiggy_food", mapCartRaw)
+		if len(mcs.Items) != 3 || mcs.Items[0].ItemID != "a" || mcs.Items[1].ItemID != "m" || mcs.Items[2].ItemID != "z" {
+			t.Fatalf("expected deterministic sorted map-keyed cart items, iter=%d got %+v", i, mcs.Items)
+		}
+	}
+
+	// 4. Dine-in slots, dine-in book, checkout receipt, orders (with activeOnly + verticals), and Manager selectors/sorting.
+	slots := providers.NormalizeDineinSlotsPayload("swiggy_dineout", "v1", map[string]any{
+		"slots": []any{map[string]any{"slot_id": "s1", "time": "20:00", "cover_charge_inr": -50, "cancellation_fee_inr": 100}},
+	})
+	if len(slots) != 1 || slots[0].CoverChargeINR != 0 || slots[0].CancellationFeeINR != 100 {
+		t.Fatalf("unexpected dinein slots: %+v", slots)
+	}
+	booked := providers.NormalizeDineinBookPayload("zomato", providers.DineinBookRequest{VenueID: "v1", Date: "2026-12-18", Time: "20:00", PartySize: 4}, map[string]any{
+		"booking": map[string]any{"booking_id": "bk9", "venue_name": "Toit", "status": "confirmed", "cover_charge_inr": 500},
+	})
+	if booked.BookingID != "bk9" || booked.CoverChargeINR != 500 {
+		t.Fatalf("unexpected dinein booking: %+v", booked)
+	}
+	rcpt := providers.NormalizeCheckoutPayload("swiggy_food", providers.CheckoutRequest{QuotedTotal: 340, PaymentMode: "UPI"}, map[string]any{
+		"order": map[string]any{"order_id": "ord1", "status": "confirmed", "total_inr": 340, "eta_mins": 25},
+	})
+	if rcpt.OrderID != "ord1" || rcpt.ETAMins != 25 {
+		t.Fatalf("unexpected checkout receipt: %+v", rcpt)
+	}
+	orders := providers.NormalizeOrdersPayload("swiggy_food", map[string]any{
+		"orders": []any{
+			map[string]any{"order_id": "o1", "restaurant_name": "Meghana", "status": "preparing", "total_inr": 340, "vertical": "food"},
+			map[string]any{"order_id": "o2", "store_name": "Instamart", "status": "delivered", "total_inr": 210, "vertical": "grocery"},
+			map[string]any{"order_id": "o3", "vendor_name": "Amazon", "status": "shipped", "total_inr": 1999, "vertical": "shopping"},
+		},
+	}, true, 10)
+	if len(orders) != 2 || orders[0].OrderID != "o1" || orders[1].Vertical != providers.VerticalShopping {
+		t.Fatalf("unexpected active orders normalization: %+v", orders)
+	}
+
+	// Manager selectors, aliases, and SortSearchItems.
+	if got := providers.ExpandProviderSelector("swiggy"); len(got) != 4 {
+		t.Fatalf("expected 4 swiggy providers, got %v", got)
+	}
+	if got := providers.ExpandProviderSelector("shopping"); len(got) != 2 {
+		t.Fatalf("expected 2 shopping providers, got %v", got)
+	}
+	if got := providers.ExpandProviderSelector("all"); len(got) != 9 {
+		t.Fatalf("expected 9 total providers, got %v", got)
+	}
+	if providers.NormalizeProviderID("amzn") != "amazon" || providers.NormalizeProviderID("fk") != "flipkart" || providers.NormalizeProviderID("im") != "swiggy_instamart" {
+		t.Fatalf("unexpected provider alias normalization")
+	}
+	sortItems := []providers.SearchItem{
+		{Name: "Slow", ProviderID: "a", PriceINR: 100, ETAMins: 40, Rating: 4.1},
+		{Name: "Fast", ProviderID: "b", PriceINR: 150, ETAMins: 15, Rating: 4.9},
+	}
+	providers.SortSearchItems(sortItems, "eta")
+	if sortItems[0].Name != "Fast" {
+		t.Fatalf("expected Fast first on eta sort, got %+v", sortItems)
+	}
+	providers.SortSearchItems(sortItems, "rating")
+	if sortItems[0].Name != "Fast" {
+		t.Fatalf("expected highest rating first, got %+v", sortItems)
+	}
+
+	// DataDir-aware unconfigured error hint on PluggableAdapter.
+	customDir := t.TempDir()
+	bl := providers.NewBlinkitAdapter(customDir, nil, nil, nil)
+	if _, err := bl.Search(context.Background(), providers.SearchRequest{Vertical: providers.VerticalGrocery, Query: "milk"}); err == nil || !strings.Contains(err.Error(), customDir) {
+		t.Fatalf("expected dataDir-aware adapters.json hint, got %v", err)
+	}
+	// Verify all unconfigured adapter methods return ErrAdapterNotConfigured cleanly.
+	if _, err := bl.Probe(context.Background()); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected Probe unconfigured error, got %v", err)
+	}
+	if _, err := bl.Tools(context.Background(), false); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected Tools unconfigured error, got %v", err)
+	}
+	if _, err := bl.GetMenu(context.Background(), providers.MenuRequest{}); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected GetMenu unconfigured error, got %v", err)
+	}
+	if _, err := bl.GetCart(context.Background()); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected GetCart unconfigured error, got %v", err)
+	}
+	if _, err := bl.MutateCart(context.Background(), providers.CartMutation{Action: "add"}); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected MutateCart unconfigured error, got %v", err)
+	}
+	if _, _, err := bl.ListDineinSlots(context.Background(), "", "", "", "", 2); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected ListDineinSlots unconfigured error, got %v", err)
+	}
+	if _, err := bl.BookDinein(context.Background(), providers.DineinBookRequest{}); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected BookDinein unconfigured error, got %v", err)
+	}
+	if _, err := bl.Checkout(context.Background(), providers.CheckoutRequest{}); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected Checkout unconfigured error, got %v", err)
+	}
+	if _, _, err := bl.ListOrders(context.Background(), false, 5); !errors.Is(err, providers.ErrAdapterNotConfigured) {
+		t.Fatalf("expected ListOrders unconfigured error, got %v", err)
+	}
+	_ = bl.Close()
+}
+
+func TestMCPProviderFullLifecycleAndManagerFanOut(t *testing.T) {
+	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "full-mock", Version: "1.0"}, nil)
+	addJSONTool := func(name, desc, payload string) {
+		srv.AddTool(&sdkmcp.Tool{
+			Name:        name,
+			Description: desc,
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"restaurant_id":{"type":"string"},"item_id":{"type":"string"},"qty":{"type":"integer"},"coupon":{"type":"string"},"address_id":{"type":"string"},"slot_id":{"type":"string"},"date":{"type":"string"},"time":{"type":"string"},"party_size":{"type":"integer"},"cart_id":{"type":"string"},"limit":{"type":"integer"}}}`),
+		}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+			return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: payload}}}, nil
+		})
+	}
+	addJSONTool("search_restaurants", "Search food restaurants", `{"restaurants":[{"id":"r1","name":"MTR","price_inr":180,"veg":true,"in_stock":true},{"id":"r2","name":"NonVeg Grill","price_inr":250,"veg":false,"in_stock":true}]}`)
+	addJSONTool("get_menu", "Get restaurant menu", `{"restaurant_name":"MTR","items":[{"id":"m1","name":"Masala Dosa","price_inr":110,"veg":true},{"id":"m2","name":"Filter Coffee","price_inr":50,"veg":true}]}`)
+	addJSONTool("get_cart", "View active cart", `{"cart_id":"c1","items":[{"item_id":"m1","name":"Masala Dosa","qty":1,"price_inr":110}],"total_inr":110}`)
+	addJSONTool("add_to_cart", "Add item to cart", `{"cart_id":"c1","items":[{"item_id":"m1","name":"Masala Dosa","qty":1,"price_inr":110}],"total_inr":110}`)
+	addJSONTool("update_cart", "Update cart item qty", `{"cart_id":"c1","items":[{"item_id":"m1","name":"Masala Dosa","qty":2,"price_inr":110}],"total_inr":220}`)
+	addJSONTool("clear_cart", "Clear active cart", `{"cart_id":"c1","items":[],"total_inr":0}`)
+	addJSONTool("apply_coupon", "Apply promo coupon", `{"cart_id":"c1","coupon_applied":"SAVE20","items":[{"item_id":"m1","name":"Masala Dosa","qty":2,"price_inr":110}],"discount_inr":20,"total_inr":200}`)
+	addJSONTool("get_slots", "List dine-in slots", `{"slots":[{"slot_id":"s1","venue_id":"v1","time":"19:30","cover_charge_inr":0}]}`)
+	addJSONTool("book_table", "Book dining table", `{"booking_id":"b1","venue_name":"MTR","status":"confirmed"}`)
+	addJSONTool("place_order", "Place live checkout order", `{"order_id":"ord1","status":"confirmed","total_inr":200}`)
+	addJSONTool("list_orders", "List orders", `{"orders":[{"order_id":"ord1","restaurant_name":"MTR","status":"preparing","total_inr":200}]}`)
+
+	h := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server { return srv }, &sdkmcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	dir := t.TempDir()
+	vault, _ := oauth.OpenVault(dir)
+	cache, _ := mcpclient.OpenSchemaCache(dir)
+	_ = vault.SaveToken(oauth.TokenRecord{ProviderID: "swiggy_food", AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour)})
+
+	p := providers.NewMCPProvider(providers.ProviderSpec{
+		ID: "swiggy_food", DisplayName: "Swiggy Food", Verticals: []providers.Vertical{providers.VerticalFood, providers.VerticalDinein},
+		Endpoint: ts.URL, Official: true,
+	}, vault, cache, ts.Client().Transport)
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+	if sr, err := p.Search(ctx, providers.SearchRequest{Vertical: providers.VerticalFood, Query: "Dosa", VegOnly: true, Limit: 5}); err != nil || len(sr.Items) != 1 || sr.Items[0].ID != "r1" {
+		t.Fatalf("Search(VegOnly) failed: err=%v sr=%+v", err, sr)
+	}
+	if mr, err := p.GetMenu(ctx, providers.MenuRequest{RestaurantID: "r1", Query: "coffee", Limit: 5}); err != nil || len(mr.Items) != 1 || mr.Items[0].ID != "m2" {
+		t.Fatalf("GetMenu(Query) failed: err=%v mr=%+v", err, mr)
+	}
+	if _, err := p.MutateCart(ctx, providers.CartMutation{Action: "view"}); err != nil {
+		t.Fatalf("MutateCart(view) failed: %v", err)
+	}
+	if _, err := p.MutateCart(ctx, providers.CartMutation{Action: "add", RestaurantID: "r1", ItemID: "m1", Qty: 1, AddressID: "a1"}); err != nil {
+		t.Fatalf("MutateCart(add) failed: %v", err)
+	}
+	if _, err := p.MutateCart(ctx, providers.CartMutation{Action: "update", RestaurantID: "r1", ItemID: "m1", Qty: 2}); err != nil {
+		t.Fatalf("MutateCart(update) failed: %v", err)
+	}
+	if _, err := p.MutateCart(ctx, providers.CartMutation{Action: "coupon", Coupon: "SAVE20"}); err != nil {
+		t.Fatalf("MutateCart(coupon) failed: %v", err)
+	}
+	if _, err := p.MutateCart(ctx, providers.CartMutation{Action: "clear"}); err != nil {
+		t.Fatalf("MutateCart(clear) failed: %v", err)
+	}
+	if _, err := p.MutateCart(ctx, providers.CartMutation{Action: "bogus"}); err == nil {
+		t.Fatalf("expected unsupported cart action error")
+	}
+	if slots, _, err := p.ListDineinSlots(ctx, "v1", "MTR", "Indiranagar", "2026-12-18", 2); err != nil || len(slots) != 1 {
+		t.Fatalf("ListDineinSlots failed: err=%v slots=%+v", err, slots)
+	}
+	if bk, err := p.BookDinein(ctx, providers.DineinBookRequest{VenueID: "v1", SlotID: "s1", Date: "2026-12-18", Time: "19:30", PartySize: 2}); err != nil || bk.BookingID != "b1" {
+		t.Fatalf("BookDinein failed: err=%v bk=%+v", err, bk)
+	}
+	if rcpt, err := p.Checkout(ctx, providers.CheckoutRequest{CartID: "c1", AddressID: "a1", PaymentMode: "UPI", QuotedTotal: 200}); err != nil || rcpt.OrderID != "ord1" {
+		t.Fatalf("Checkout failed: err=%v rcpt=%+v", err, rcpt)
+	}
+	if orders, _, err := p.ListOrders(ctx, true, 5); err != nil || len(orders) != 1 {
+		t.Fatalf("ListOrders failed: err=%v orders=%+v", err, orders)
+	}
+
+	// Default NewManager + ListMeta + SelectProviders + FanOutSearch + Close.
+	mgr := providers.NewManager(dir, vault, cache, ts.Client().Transport)
+	if len(mgr.ListMeta(ctx)) != 9 {
+		t.Fatalf("expected 9 registered providers in default manager, got %d", len(mgr.ListMeta(ctx)))
+	}
+	mgr.Register(p)
+	targets := mgr.SelectProviders(ctx, []string{"swiggy_food"}, providers.VerticalFood, nil, true)
+	if len(targets) != 1 {
+		t.Fatalf("expected 1 selected provider, got %d", len(targets))
+	}
+	outcomes := mgr.FanOutSearch(ctx, targets, providers.SearchRequest{Vertical: providers.VerticalFood, Query: "Dosa", Limit: 5})
+	if len(outcomes) != 1 || outcomes[0].Err != nil {
+		t.Fatalf("FanOutSearch failed: %+v", outcomes)
+	}
+	_ = mgr.Close()
+}
