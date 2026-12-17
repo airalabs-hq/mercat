@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 var (
 	etaMinuteRe    = regexp.MustCompile(`(?i)\b(\d+)\s*(?:-\s*(\d+)\s*)?(?:mins?|minutes?)\b|\b(\d+)m\b`)
-	etaHourRe      = regexp.MustCompile(`(?i)\b(\d{1,2})\s*(?:hrs?|hours?)\b|\b(\d{1,2})h\b`)
+	etaHourRe      = regexp.MustCompile(`(?i)\b(\d{1,2}(?:\.\d+)?)\s*(?:hrs?|hours?)\b|\b(\d{1,2}(?:\.\d+)?)h\b`)
 	priceExtractRe = regexp.MustCompile(`(?:₹|rs\.?|inr)?\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)`)
 	offerPctRe     = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*%`)
 	offerUpToRe    = regexp.MustCompile(`(?i)(?:up\s*to|upto|max(?:imum)?)\s*(?:₹|rs\.?|inr)?\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)`)
@@ -58,12 +59,12 @@ func NormalizeSearchPayload(providerID, providerName string, vertical Vertical, 
 		}
 		seen[key] = true
 
-		price := pickPrice(m, "price_inr", "price", "selling_price", "discounted_price", "deal_price", "cost_for_two", "costForTwo", "avg_cost", "fee")
-		mrp := pickPrice(m, "mrp_inr", "mrp", "original_price", "list_price")
-		delFee := pickPrice(m, "delivery_fee_inr", "delivery_fee", "delivery_charge", "shipping_fee_inr", "shipping_fee")
-		platFee := pickPrice(m, "platform_fee_inr", "platform_fee", "handling_fee", "protect_promise_fee")
-		packFee := pickPrice(m, "packaging_fee_inr", "packaging_fee", "packing_charge")
-		disc := pickPrice(m, "discount_inr", "best_discount_inr", "bank_discount_inr", "discount", "savings")
+		price := pickNonNegativePrice(m, "price_inr", "price", "selling_price", "discounted_price", "deal_price", "cost_for_two", "costForTwo", "avg_cost", "fee")
+		mrp := pickNonNegativePrice(m, "mrp_inr", "mrp", "original_price", "list_price")
+		delFee := pickNonNegativePrice(m, "delivery_fee_inr", "delivery_fee", "delivery_charge", "shipping_fee_inr", "shipping_fee")
+		platFee := pickNonNegativePrice(m, "platform_fee_inr", "platform_fee", "handling_fee", "protect_promise_fee")
+		packFee := pickNonNegativePrice(m, "packaging_fee_inr", "packaging_fee", "packing_charge")
+		disc := pickDiscount(m, "discount_inr", "best_discount_inr", "bank_discount_inr", "discount", "savings")
 		coupon := pickString(m, "best_coupon", "coupon_code", "promo_code", "bank_offer_code", "coupon")
 		offer := pickString(m, "offer_summary", "bank_offer", "offer", "discount_text", "promo_text", "header_offer")
 		if offer == "" {
@@ -90,7 +91,7 @@ func NormalizeSearchPayload(providerID, providerName string, vertical Vertical, 
 			vegPtr = &b
 		}
 
-		landed := pickPrice(m, "landed_est_inr", "landed_cost")
+		landed := pickNonNegativePrice(m, "landed_est_inr", "landed_cost")
 		if landed == 0 && price > 0 {
 			landed = round2(math.Max(0, price+delFee+platFee+packFee-disc))
 		}
@@ -121,8 +122,8 @@ func NormalizeSearchPayload(providerID, providerName string, vertical Vertical, 
 			Veg:          vegPtr,
 			InStock:      inStock,
 			OfferSummary: offer,
-			Cancellation: round2(pickPrice(m, "cancellation_fee_inr", "cancellation_fee")),
-			CoverCharge:  round2(pickPrice(m, "cover_charge_inr", "cover_charge", "booking_fee")),
+			Cancellation: round2(pickNonNegativePrice(m, "cancellation_fee_inr", "cancellation_fee")),
+			CoverCharge:  round2(pickNonNegativePrice(m, "cover_charge_inr", "cover_charge", "booking_fee")),
 			DistanceKM:   pickFloat(m, "distance_km", "distance"),
 		}
 		out = append(out, item)
@@ -153,9 +154,9 @@ func NormalizeMenuPayload(providerID, restaurantID string, raw any, vegOnly bool
 		if name == "" {
 			continue
 		}
-		// Skip pure container objects that have nested items without a price.
-		price := pickPrice(m, "price_inr", "price", "selling_price", "final_price")
-		if price == 0 && (m["items"] != nil || m["dishes"] != nil) {
+		// Skip pure container objects that have nested items/products/menu without a price.
+		price := pickNonNegativePrice(m, "price_inr", "price", "selling_price", "final_price")
+		if price == 0 && (m["items"] != nil || m["dishes"] != nil || m["products"] != nil || m["menu"] != nil) {
 			continue
 		}
 		var vegPtr *bool
@@ -177,7 +178,7 @@ func NormalizeMenuPayload(providerID, restaurantID string, raw any, vegOnly bool
 			Description: truncateText(pickString(m, "description", "desc"), 90),
 			PackSize:    pickString(m, "pack_size", "weight", "unit", "variant"),
 			PriceINR:    round2(price),
-			OriginalINR: round2(pickPrice(m, "original_price", "mrp_inr", "mrp")),
+			OriginalINR: round2(pickNonNegativePrice(m, "original_price", "mrp_inr", "mrp")),
 			Rating:      pickFloat(m, "rating", "avg_rating"),
 			Veg:         vegPtr,
 			InStock:     inStock,
@@ -204,13 +205,13 @@ func NormalizeCartPayload(providerID string, raw any) CartSummary {
 	cs.AddressTag = pickString(root, "address_tag", "address_label")
 	cs.AddressText = pickString(root, "address_text", "delivery_address", "address")
 	cs.CouponApplied = pickString(root, "coupon_applied", "coupon", "coupon_code", "promo_code")
-	cs.ItemTotalINR = round2(pickPrice(root, "item_total_inr", "item_total", "subtotal"))
-	cs.DeliveryFeeINR = round2(pickPrice(root, "delivery_fee_inr", "delivery_fee", "delivery_charge"))
-	cs.PackagingINR = round2(pickPrice(root, "packaging_fee_inr", "packaging_fee", "restaurant_charges"))
-	cs.PlatformFeeINR = round2(pickPrice(root, "platform_fee_inr", "platform_fee", "handling_fee"))
-	cs.TaxINR = round2(pickPrice(root, "tax_inr", "tax", "gst", "taxes"))
-	cs.DiscountINR = round2(pickPrice(root, "discount_inr", "discount", "coupon_discount"))
-	cs.TotalINR = round2(pickPrice(root, "total_inr", "to_pay", "grand_total", "payable_amount", "total"))
+	cs.ItemTotalINR = round2(pickNonNegativePrice(root, "item_total_inr", "item_total", "subtotal"))
+	cs.DeliveryFeeINR = round2(pickNonNegativePrice(root, "delivery_fee_inr", "delivery_fee", "delivery_charge"))
+	cs.PackagingINR = round2(pickNonNegativePrice(root, "packaging_fee_inr", "packaging_fee", "restaurant_charges"))
+	cs.PlatformFeeINR = round2(pickNonNegativePrice(root, "platform_fee_inr", "platform_fee", "handling_fee"))
+	cs.TaxINR = round2(pickNonNegativePrice(root, "tax_inr", "tax", "gst", "taxes"))
+	cs.DiscountINR = round2(pickDiscount(root, "discount_inr", "discount", "coupon_discount"))
+	cs.TotalINR = round2(pickNonNegativePrice(root, "total_inr", "to_pay", "grand_total", "payable_amount", "total"))
 	cs.ETAMins, _ = pickETA(root)
 
 	if addrObj, ok := root["address"].(map[string]any); ok {
@@ -225,7 +226,7 @@ func NormalizeCartPayload(providerID string, raw any) CartSummary {
 		}
 	}
 
-	lineMaps := collectCandidateMaps(root, []string{"items", "lines", "cart_items", "products"})
+	lineMaps := collectCartLineMaps(root)
 	var sumItems float64
 	for _, lm := range lineMaps {
 		name := pickString(lm, "name", "item_name", "product_name", "title")
@@ -236,8 +237,8 @@ func NormalizeCartPayload(providerID string, raw any) CartSummary {
 		if qty <= 0 {
 			qty = 1
 		}
-		unit := pickPrice(lm, "unit_inr", "unit_price", "price_inr", "price")
-		tot := pickPrice(lm, "total_inr", "line_total", "final_price")
+		unit := pickNonNegativePrice(lm, "unit_inr", "unit_price", "price_inr", "price")
+		tot := pickNonNegativePrice(lm, "total_inr", "line_total", "final_price")
 		if tot == 0 && unit > 0 {
 			tot = unit * float64(qty)
 		}
@@ -262,7 +263,7 @@ func NormalizeCartPayload(providerID string, raw any) CartSummary {
 	if cs.ItemTotalINR == 0 && sumItems > 0 {
 		cs.ItemTotalINR = round2(sumItems)
 	}
-	if cs.TotalINR == 0 {
+	if cs.TotalINR == 0 && (len(cs.Items) > 0 || cs.ItemTotalINR > 0) {
 		cs.TotalINR = round2(math.Max(0, cs.ItemTotalINR+cs.DeliveryFeeINR+cs.PackagingINR+cs.PlatformFeeINR+cs.TaxINR-cs.DiscountINR))
 	}
 	return cs
@@ -287,8 +288,8 @@ func NormalizeDineinSlotsPayload(providerID, venueID string, raw any) []DineinSl
 			Time:               tm,
 			DiscountLabel:      pickString(m, "discount_label", "offer", "offer_text", "deal"),
 			DiscountPct:        pickFloat(m, "discount_pct", "discount_percent"),
-			CoverChargeINR:     round2(pickPrice(m, "cover_charge_inr", "cover_charge", "booking_fee")),
-			CancellationFeeINR: round2(pickPrice(m, "cancellation_fee_inr", "cancellation_fee", "no_show_fee")),
+			CoverChargeINR:     round2(pickNonNegativePrice(m, "cover_charge_inr", "cover_charge", "booking_fee")),
+			CancellationFeeINR: round2(pickNonNegativePrice(m, "cancellation_fee_inr", "cancellation_fee", "no_show_fee")),
 			SeatsAvailable:     pickInt(m, "seats_available", "available_seats", "tables_left"),
 		})
 	}
@@ -323,8 +324,8 @@ func NormalizeDineinBookPayload(providerID string, req DineinBookRequest, raw an
 		res.Status = s
 	}
 	res.OfferApplied = pickString(root, "offer_applied", "offer", "discount_label")
-	res.CoverChargeINR = round2(pickPrice(root, "cover_charge_inr", "cover_charge", "booking_fee"))
-	res.CancellationFeeINR = round2(pickPrice(root, "cancellation_fee_inr", "cancellation_fee"))
+	res.CoverChargeINR = round2(pickNonNegativePrice(root, "cover_charge_inr", "cover_charge", "booking_fee"))
+	res.CancellationFeeINR = round2(pickNonNegativePrice(root, "cancellation_fee_inr", "cancellation_fee"))
 	return res
 }
 
@@ -345,7 +346,7 @@ func NormalizeCheckoutPayload(providerID string, req CheckoutRequest, raw any) C
 	if s := pickString(root, "status", "order_status"); s != "" {
 		out.Status = s
 	}
-	if tot := pickPrice(root, "total_inr", "total", "paid_amount"); tot > 0 {
+	if tot := pickNonNegativePrice(root, "total_inr", "total", "paid_amount"); tot > 0 {
 		out.TotalINR = round2(tot)
 	}
 	out.ETAMins, _ = pickETA(root)
@@ -388,7 +389,7 @@ func NormalizeOrdersPayload(providerID string, raw any, activeOnly bool, limit i
 			VendorName: vendor,
 			Status:     st,
 			ItemsBrief: truncateText(pickString(m, "items_brief", "summary", "items_summary"), 80),
-			TotalINR:   round2(pickPrice(m, "total_inr", "total", "amount")),
+			TotalINR:   round2(pickNonNegativePrice(m, "total_inr", "total", "amount")),
 			ETAMins:    eta,
 			PlacedAt:   pickString(m, "placed_at", "created_at", "order_time"),
 		})
@@ -415,6 +416,38 @@ func unwrapMap(raw any, keys ...string) map[string]any {
 		}
 	}
 	return m
+}
+
+// collectCartLineMaps extracts line items strictly from explicit cart line-item arrays,
+// avoiding misparsing UI banners or available_coupons on empty carts.
+func collectCartLineMaps(root map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, key := range []string{"items", "lines", "cart_items", "products"} {
+		rawList, ok := root[key]
+		if !ok || rawList == nil {
+			continue
+		}
+		switch arr := rawList.(type) {
+		case []any:
+			for _, elem := range arr {
+				if m, ok := elem.(map[string]any); ok {
+					out = append(out, m)
+				}
+			}
+		case map[string]any:
+			mapKeys := make([]string, 0, len(arr))
+			for k := range arr {
+				mapKeys = append(mapKeys, k)
+			}
+			sort.Strings(mapKeys)
+			for _, k := range mapKeys {
+				if m, ok := arr[k].(map[string]any); ok {
+					out = append(out, m)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func collectCandidateMaps(raw any, preferredKeys []string) []map[string]any {
@@ -551,22 +584,24 @@ func pickFloat(m map[string]any, keys ...string) float64 {
 		}
 		switch n := v.(type) {
 		case float64:
-			return n
+			if !math.IsNaN(n) && !math.IsInf(n, 0) {
+				return n
+			}
 		case int:
 			return float64(n)
 		case int64:
 			return float64(n)
 		case json.Number:
-			if f, err := n.Float64(); err == nil {
+			if f, err := n.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f
 			}
 		case string:
 			cleaned := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(n, "₹"), "Rs."))
-			if f, err := strconv.ParseFloat(strings.ReplaceAll(cleaned, ",", ""), 64); err == nil {
+			if f, err := strconv.ParseFloat(strings.ReplaceAll(cleaned, ",", ""), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f
 			}
 			if sub := priceExtractRe.FindStringSubmatch(strings.ToLower(n)); len(sub) >= 2 {
-				if f, err := strconv.ParseFloat(strings.ReplaceAll(sub[1], ",", ""), 64); err == nil {
+				if f, err := strconv.ParseFloat(strings.ReplaceAll(sub[1], ",", ""), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 					return f
 				}
 			}
@@ -578,11 +613,27 @@ func pickFloat(m map[string]any, keys ...string) float64 {
 func pickPrice(m map[string]any, keys ...string) float64 {
 	// Check explicit *_paise variant first if present.
 	for _, k := range keys {
-		if p := pickFloat(m, k+"_paise"); p > 0 {
+		if p := pickFloat(m, k+"_paise"); p != 0 {
 			return p / 100.0
 		}
 	}
 	return pickFloat(m, keys...)
+}
+
+func pickNonNegativePrice(m map[string]any, keys ...string) float64 {
+	v := pickPrice(m, keys...)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func pickDiscount(m map[string]any, keys ...string) float64 {
+	v := pickPrice(m, keys...)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Abs(v)
 }
 
 func pickInt(m map[string]any, keys ...string) int {
@@ -646,8 +697,8 @@ func pickETA(m map[string]any) (int, string) {
 			if hStr == "" {
 				hStr = hm[2]
 			}
-			if h, err := strconv.Atoi(hStr); err == nil && h > 0 {
-				totalMins += h * 60
+			if h, err := strconv.ParseFloat(hStr, 64); err == nil && h > 0 && !math.IsNaN(h) && !math.IsInf(h, 0) {
+				totalMins += int(math.Round(h * 60))
 			}
 		}
 		if match := etaMinuteRe.FindStringSubmatch(txt); len(match) >= 4 {
