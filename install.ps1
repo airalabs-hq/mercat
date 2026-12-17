@@ -34,10 +34,11 @@ try {
         }
         Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
         $ExeSrc = Join-Path $TmpDir "mercat.exe"
-        if (Test-Path $ExeSrc) {
-            Copy-Item -Path $ExeSrc -Destination (Join-Path $InstallDir "mercat.exe") -Force
-            Write-Host "Installed prebuilt binary (SHA-256 verified): $(Join-Path $InstallDir 'mercat.exe')"
+        if (-not (Test-Path $ExeSrc)) {
+            throw "Expected mercat.exe inside $ZipName."
         }
+        Copy-Item -Path $ExeSrc -Destination (Join-Path $InstallDir "mercat.exe") -Force
+        Write-Host "Installed prebuilt binary (SHA-256 verified): $(Join-Path $InstallDir 'mercat.exe')"
     } catch {
         if ($_.Exception.Message -like "*SHA-256 checksum*") { throw }
         if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
