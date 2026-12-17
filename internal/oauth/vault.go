@@ -91,8 +91,12 @@ func OpenVault(dataDir string) (*Vault, error) {
 			Clients: make(map[string]ClientRegistration),
 		},
 	}
-	key, err := v.loadOrCreateKey()
-	if err != nil {
+	var key [32]byte
+	if err := filelock.WithLock(v.lockPath, func() error {
+		var kErr error
+		key, kErr = v.loadOrCreateKeyLocked()
+		return kErr
+	}); err != nil {
 		return nil, err
 	}
 	v.key = key
@@ -102,14 +106,15 @@ func OpenVault(dataDir string) (*Vault, error) {
 	return v, nil
 }
 
-func (v *Vault) loadOrCreateKey() ([32]byte, error) {
+func (v *Vault) loadOrCreateKeyLocked() ([32]byte, error) {
 	var out [32]byte
 	if env := strings.TrimSpace(os.Getenv("MERCAT_VAULT_KEY")); env != "" {
 		return sha256.Sum256([]byte(env)), nil
 	}
-	if raw, err := os.ReadFile(v.keyPath); err == nil {
+	raw, err := os.ReadFile(v.keyPath)
+	if err == nil {
 		trimmed := strings.TrimSpace(string(raw))
-		if decoded, err := hex.DecodeString(trimmed); err == nil && len(decoded) == 32 {
+		if decoded, dErr := hex.DecodeString(trimmed); dErr == nil && len(decoded) == 32 {
 			copy(out[:], decoded)
 			_ = os.Chmod(v.keyPath, 0o600)
 			return out, nil
@@ -119,6 +124,12 @@ func (v *Vault) loadOrCreateKey() ([32]byte, error) {
 			_ = os.Chmod(v.keyPath, 0o600)
 			return out, nil
 		}
+		// Never overwrite a corrupt .vault.key if an encrypted vault already exists; fail closed.
+		if _, statErr := os.Stat(v.encPath); statErr == nil {
+			return out, fmt.Errorf("corrupt vault key file %s while %s exists", v.keyPath, v.encPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return out, fmt.Errorf("read vault key: %w", err)
 	}
 	if _, err := rand.Read(out[:]); err != nil {
 		return out, fmt.Errorf("generate vault key: %w", err)
