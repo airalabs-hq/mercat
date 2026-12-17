@@ -3,6 +3,7 @@
 package filelock
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -21,9 +22,21 @@ func WithLock(lockPath string, fn func() error) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
 	}
-	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	defer func() {
+		for {
+			if uerr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); !errors.Is(uerr, syscall.EINTR) {
+				break
+			}
+		}
+	}()
 	return fn()
 }
