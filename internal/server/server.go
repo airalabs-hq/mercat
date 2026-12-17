@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +30,27 @@ import (
 
 const (
 	maxPayloadRunes = 12000
+	maxErrorRunes   = 4000
+	maxRPCRespBytes = 16 << 20
 )
+
+// ProfileHash returns a non-sensitive 16-hex-char fingerprint of a canonical profile data directory.
+// Exposed on /healthz so multi-profile clients can verify daemon ownership without leaking host filesystem paths.
+func ProfileHash(dataDir string) string {
+	trimmed := strings.TrimSpace(dataDir)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = eval
+	}
+	sum := sha256.Sum256([]byte(clean))
+	return hex.EncodeToString(sum[:8])
+}
 
 // Tokens holds static Bearer tokens for full vs read_only MCP clients.
 type Tokens struct {
@@ -89,7 +112,7 @@ func (s *Service) SetShutdownFunc(fn func()) {
 	s.shutdownMu.Unlock()
 }
 
-// Close stops active SSE streams and cancels any in-flight loopback OAuth callback listeners managed by the daemon.
+// Close stops active SSE streams, closes pooled upstream MCP sessions, and cancels in-flight loopback OAuth listeners.
 func (s *Service) Close() {
 	s.closeOnce.Do(func() {
 		close(s.closing)
@@ -105,6 +128,9 @@ func (s *Service) Close() {
 		if pa != nil && pa.Cancel != nil {
 			pa.Cancel()
 		}
+	}
+	if s.mgr != nil {
+		_ = s.mgr.Close()
 	}
 }
 
@@ -165,6 +191,7 @@ func (s *Service) Handler() http.Handler {
 			"ok":            true,
 			"service":       "mercat",
 			"version":       version.Version,
+			"profile_hash":  ProfileHash(s.dataDir),
 			"connected":     connected,
 			"providers":     len(metas),
 			"checkout_mode": pol.CheckoutMode,
@@ -469,6 +496,9 @@ func (s *Service) startProviderAuth(ctx context.Context, rawProvider string, ope
 			totalTools := 0
 			for _, id := range siblingIDs {
 				if p, ok := s.mgr.Get(id); ok {
+					if r, ok := p.(interface{ ResetSession() }); ok {
+						r.ResetSession()
+					}
 					if tools, tErr := p.Tools(bgCtx, true); tErr == nil {
 						totalTools += len(tools)
 					}
@@ -579,7 +609,8 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 		Description: "Compact provider & OAuth readiness summary",
 		MIMEType:    "text/plain",
 	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
-		txt := compact.FormatStatus(s.mgr.ListMeta(ctx), s.fw.Policy(), mode, s.fw.ActiveTokenCount(), len(s.fw.ListPendingChallenges()))
+		pol, pending, active := s.fw.Snapshot()
+		txt := compact.FormatStatus(s.mgr.ListMeta(ctx), pol, mode, active, len(pending))
 		return &sdkmcp.ReadResourceResult{
 			Contents: []*sdkmcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/plain", Text: txt}},
 		}, nil
@@ -591,7 +622,8 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 		Description: "Current checkout mode, spend caps, allowed addresses, and pending challenges",
 		MIMEType:    "text/plain",
 	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
-		txt := compact.FormatFirewall(s.fw.Policy(), s.fw.ListPendingChallenges(), s.fw.ActiveTokenCount())
+		pol, pending, active := s.fw.Snapshot()
+		txt := compact.FormatFirewall(pol, pending, active)
 		return &sdkmcp.ReadResourceResult{
 			Contents: []*sdkmcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/plain", Text: txt}},
 		}, nil
@@ -760,9 +792,10 @@ func (s *Service) regStatus(srv *sdkmcp.Server, mode string) {
 				return errResult(err.Error()), nil
 			}
 			if res.AlreadyConnected {
+				pol, pending, active := s.fw.Snapshot()
 				txt := fmt.Sprintf("Already connected: %s (covers: %s). Pass force=true to re-authenticate.\n\n",
 					res.DisplayName, strings.Join(res.SharedProviders, ", "))
-				txt += compact.FormatStatus(s.mgr.ListMeta(ctx), s.fw.Policy(), mode, s.fw.ActiveTokenCount(), len(s.fw.ListPendingChallenges()))
+				txt += compact.FormatStatus(s.mgr.ListMeta(ctx), pol, mode, active, len(pending))
 				return textResult(txt), nil
 			}
 			sharedNote := ""
@@ -786,7 +819,8 @@ func (s *Service) regStatus(srv *sdkmcp.Server, mode string) {
 			}
 			wg.Wait()
 		}
-		txt := compact.FormatStatus(s.mgr.ListMeta(ctx), s.fw.Policy(), mode, s.fw.ActiveTokenCount(), len(s.fw.ListPendingChallenges()))
+		pol, pending, active := s.fw.Snapshot()
+		txt := compact.FormatStatus(s.mgr.ListMeta(ctx), pol, mode, active, len(pending))
 		return textResult(txt), nil
 	})
 }
@@ -1341,7 +1375,8 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 		default:
 			return errResult(fmt.Sprintf("Action %q is restricted to local terminal CLI or AiRA ACP host to prevent prompt-injection firewall bypass. Run: mercat firewall %s", act, act)), nil
 		}
-		return textResult(compact.FormatFirewall(s.fw.Policy(), s.fw.ListPendingChallenges(), s.fw.ActiveTokenCount())), nil
+		pol, pending, active := s.fw.Snapshot()
+		return textResult(compact.FormatFirewall(pol, pending, active)), nil
 	})
 }
 
@@ -1398,7 +1433,7 @@ func textResult(s string) *sdkmcp.CallToolResult {
 }
 
 func errResult(msg string) *sdkmcp.CallToolResult {
-	return &sdkmcp.CallToolResult{IsError: true, Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: msg}}}
+	return &sdkmcp.CallToolResult{IsError: true, Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: capPayload(msg, maxErrorRunes)}}}
 }
 
 func capPayload(s string, maxRunes int) string {
@@ -1409,7 +1444,16 @@ func capPayload(s string, maxRunes int) string {
 	if len(r) <= maxRunes {
 		return s
 	}
-	return string(r[:maxRunes]) + "\n... [truncated at 12KB; narrow query or lower limit]"
+	cut := string(r[:maxRunes])
+	notice := "\n... [truncated at 12KB; narrow query or lower limit]"
+	if maxRunes != maxPayloadRunes {
+		notice = fmt.Sprintf("\n... [truncated at %d chars]", maxRunes)
+	}
+	// Preserve prompt-injection isolation boundary if truncation cut inside <mercat_vendor_data>.
+	if strings.Count(cut, "<mercat_vendor_data>") > strings.Count(cut, "</mercat_vendor_data>") {
+		return cut + notice + "\n</mercat_vendor_data>"
+	}
+	return cut + notice
 }
 
 func decodeArgs(req *sdkmcp.CallToolRequest, dst any) *sdkmcp.CallToolResult {
@@ -1575,6 +1619,15 @@ func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDae
 				resp, body, err = postRPC(ctx, client, ep, token, line)
 			}
 		}
+		// Self-heal multi-profile or third-party port collisions: if the resolved port returned 401/404/405
+		// (e.g. default profile or another local server occupies 18743), ask ensureDaemon to verify profile_hash
+		// and start this profile's own daemon on a free loopback port, retrying only when the endpoint changed.
+		if err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) && ensureDaemon != nil {
+			if newEp, startErr := ensureDaemon(); startErr == nil && newEp != "" && newEp != ep {
+				ep = newEp
+				resp, body, err = postRPC(ctx, client, ep, token, line)
+			}
+		}
 		if err != nil {
 			writeRPCError(out, line, -32000, fmt.Sprintf("mercat daemon unreachable at %s: %v", ep, err))
 			continue
@@ -1647,9 +1700,15 @@ func postRPC(ctx context.Context, client *http.Client, endpoint, token string, l
 	if err != nil {
 		return nil, nil, err
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRPCRespBytes+1))
 	_ = resp.Body.Close()
-	return resp, body, readErr
+	if readErr != nil {
+		return resp, nil, readErr
+	}
+	if len(body) > maxRPCRespBytes {
+		return resp, nil, fmt.Errorf("daemon RPC response exceeded %d byte limit", maxRPCRespBytes)
+	}
+	return resp, body, nil
 }
 
 func writeRPCError(out io.Writer, reqLine []byte, code int, msg string) {
