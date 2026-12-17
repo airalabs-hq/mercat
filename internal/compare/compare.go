@@ -542,9 +542,8 @@ var stopWords = map[string]bool{
 
 func normalizeTitleTokens(s string) []string {
 	// Strip pack sizes before similarity clustering so "Amul Butter 500 g" matches "Amul Butter 500g",
-	// and unit_price mode can compare 500ml vs 1L (compatiblePackSpec guards non-unit_price modes).
-	stripped := multiPackRe.ReplaceAllString(s, " ")
-	stripped = singleQtyRe.ReplaceAllString(stripped, " ")
+	// and unit_price mode can compare 500ml vs 1L, while preserving wireless tokens like "5G" / "4G".
+	stripped := stripPackTokens(s)
 	clean := strings.ToLower(stripped)
 	var tokens []string
 	var cur strings.Builder
