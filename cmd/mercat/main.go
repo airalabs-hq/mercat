@@ -31,12 +31,18 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		return
+	if code := runCLI(os.Args[1:]); code != 0 {
+		os.Exit(code)
 	}
-	sub := strings.ToLower(strings.TrimSpace(os.Args[1]))
-	args := os.Args[2:]
+}
+
+func runCLI(argv []string) int {
+	if len(argv) < 1 {
+		printUsage()
+		return 0
+	}
+	sub := strings.ToLower(strings.TrimSpace(argv[0]))
+	args := argv[1:]
 	var err error
 	switch sub {
 	case "connect":
@@ -68,12 +74,13 @@ func main() {
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", sub)
 		printUsage()
-		os.Exit(2)
+		return 2
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func printUsage() {
@@ -185,6 +192,9 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := setup.ValidateLoopbackAddr(cfg.BindAddr); err != nil {
+		return err
+	}
 	if !cfg.ExplicitAddr {
 		if picked, err := setup.PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
 			cfg.BindAddr = picked
@@ -225,7 +235,9 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	svc.SetShutdownFunc(stop)
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		svc.Close()
 		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -237,8 +249,11 @@ func cmdServe(args []string) error {
 	logger.Printf("listening on %s (MCP: %s, ACP: %s/acp/challenges)", cfg.BindAddr, cfg.MCPURL(), cfg.BaseURL())
 	err = srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
 		return nil
 	}
+	stop()
+	<-shutdownDone
 	return err
 }
 
@@ -271,6 +286,9 @@ func cmdConnect(args []string) error {
 	}
 	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
+		return err
+	}
+	if err := setup.ValidateLoopbackAddr(cfg.BindAddr); err != nil {
 		return err
 	}
 
@@ -633,14 +651,17 @@ func cmdStatus(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := setup.ValidateLoopbackAddr(cfg.BindAddr); err != nil {
+		return err
+	}
 	_, _, fw, mgr, err := openRuntime(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	h, hErr := setup.CheckHealth(ctx, cfg.BaseURL())
+	h, hErr := setup.CheckHealthForDir(ctx, cfg.BaseURL(), cfg.DataDir)
 	metas := mgr.ListMeta(ctx)
-	pol := fw.Policy()
+	pol, pending, activeTokens := fw.Snapshot()
 
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -658,7 +679,7 @@ func cmdStatus(args []string) error {
 		daemonState = fmt.Sprintf("running (%s, v%s)", cfg.BaseURL(), h.Version)
 	}
 	fmt.Printf("Daemon:    %s\n", daemonState)
-	fmt.Println(compact.FormatStatus(metas, pol, "cli", fw.ActiveTokenCount(), len(fw.ListPendingChallenges())))
+	fmt.Println(compact.FormatStatus(metas, pol, "cli", activeTokens, len(pending)))
 	return nil
 }
 
@@ -859,6 +880,7 @@ func cmdBenchmark(args []string) error {
 	}
 	mgr := providers.NewEmptyManager()
 	svc := server.New(mgr, fw, server.Tokens{Full: "mcr_bench", ReadOnly: "mcr_ro_bench"}, dir)
+	defer svc.Close()
 
 	// Measure real HTTP tools/list wire JSON from mercat's live MCP handler!
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -973,7 +995,7 @@ func cmdStdio(args []string) error {
 		return "http://" + setup.DefaultBindAddr + "/mcp"
 	}
 	ensureDaemon := func() (string, error) {
-		if ep := strings.TrimSpace(*endpoint); ep != "" && !strings.HasPrefix(ep, "http://127.0.0.1") && !strings.HasPrefix(ep, "http://localhost") {
+		if ep := strings.TrimSpace(*endpoint); ep != "" && !strings.HasPrefix(ep, "http://127.0.0.1") && !strings.HasPrefix(ep, "http://localhost") && !strings.HasPrefix(ep, "http://[::1]") {
 			return ep, nil
 		}
 		cfg, err := setup.LoadConfig(resolvedDir, *addr)
