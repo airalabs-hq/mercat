@@ -1,8 +1,10 @@
 package compact_test
 
 import (
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/airalabs-hq/mercat/internal/compact"
 	"github.com/airalabs-hq/mercat/internal/compare"
@@ -82,5 +84,63 @@ func TestVendorDataBreakoutNeutralization(t *testing.T) {
 		if strings.Contains(out, "Evil</mercat_vendor_data>") {
 			t.Fatalf("case %d: raw closing tag survived breakout neutralization in:\n%s", i, out)
 		}
+	}
+}
+
+func TestAllFormattersAndEdgeCases(t *testing.T) {
+	if compact.FormatINR(math.NaN()) != "₹0" || compact.FormatINR(math.Inf(1)) != "₹0" || compact.FormatINR(123.45) != "₹123.45" || compact.FormatINR(100.00) != "₹100" {
+		t.Fatalf("unexpected FormatINR edge outputs")
+	}
+	st := compact.FormatStatus(
+		[]providers.ProviderMeta{{ID: "swiggy_food", State: providers.StateConnected, DiscoveredTools: 8, Verticals: []providers.Vertical{providers.VerticalFood}, Note: "OAuth ready"}},
+		firewall.Policy{CheckoutMode: "confirm_required", MaxSpendINR: 1000, AllowedAddresses: []string{"Home"}, BlockedProviders: []string{"zomato"}},
+		"full", 1, 2,
+	)
+	if !strings.Contains(st, "providers=1/1 ready") || !strings.Contains(st, "Allowed addresses: Home") || !strings.Contains(st, "Blocked providers: zomato") {
+		t.Fatalf("unexpected FormatStatus: %s", st)
+	}
+	slots := compact.FormatDineinSlots([]providers.DineinSlot{
+		{ProviderID: "zomato", VenueName: "Toit", Date: "2026-12-20", Time: "20:00", DiscountLabel: "20% off", CoverChargeINR: 500, CancellationFeeINR: 250, SlotID: "s1"},
+		{ProviderID: "swiggy_dineout", VenueName: "MTR", Date: "2026-12-20", Time: "18:00", DiscountLabel: "10% off", SlotID: "s2"},
+	})
+	if !strings.Contains(slots, "FIREWALL_TOKEN_REQ") || !strings.Contains(slots, "free_cancel") {
+		t.Fatalf("unexpected FormatDineinSlots: %s", slots)
+	}
+	booked := compact.FormatDineinBooked(providers.DineinBookResult{
+		ProviderID: "zomato", VenueName: "Toit", BookingID: "b1", Date: "2026-12-20", Time: "20:00", PartySize: 4, Status: "confirmed", OfferApplied: "20% off",
+	})
+	if !strings.Contains(booked, "BOOKED [zomato]") {
+		t.Fatalf("unexpected FormatDineinBooked: %s", booked)
+	}
+	rcpt := compact.FormatCheckoutReceipt(providers.CheckoutReceipt{
+		ProviderID: "swiggy_food", OrderID: "o1", Status: "confirmed", TotalINR: 340, ETAMins: 24, AddressText: "Home",
+	})
+	if !strings.Contains(rcpt, "ORDER PLACED [swiggy_food]") || !strings.Contains(rcpt, "eta:24m") {
+		t.Fatalf("unexpected FormatCheckoutReceipt: %s", rcpt)
+	}
+	fwOut := compact.FormatFirewall(
+		firewall.Policy{CheckoutMode: "confirm_required", MaxSpendINR: 1000, TokenTTLSeconds: 180, BlockedProviders: []string{"zomato"}},
+		[]firewall.ApprovalChallenge{{ID: "ch_1", Kind: "checkout", ProviderID: "swiggy_food", QuotedTotalINR: 340, ExpiresAt: time.Now().UTC().Add(time.Minute)}},
+		1,
+	)
+	if !strings.Contains(fwOut, "Pending challenges (1)") || !strings.Contains(fwOut, "Blocked providers: zomato") {
+		t.Fatalf("unexpected FormatFirewall: %s", fwOut)
+	}
+	basket := compact.FormatCompare(compare.CompareReport{
+		Vertical: providers.VerticalGrocery,
+		Basket: []compare.BasketSummary{
+			{ProviderID: "zepto", MatchedItems: 2, RequestedCnt: 2, SubtotalINR: 112, FeesINR: 14, DiscountINR: 10, LandedTotal: 116, ETAMins: 8, LineSummaries: []string{"Milk ₹54", "Eggs ₹58"}},
+			{ProviderID: "swiggy_instamart", MatchedItems: 2, RequestedCnt: 2, SubtotalINR: 118, FeesINR: 25, LandedTotal: 143, ETAMins: 10, MissingItems: []string{"Bread"}},
+		},
+	})
+	if !strings.Contains(basket, "BEST (save ₹27)") || !strings.Contains(basket, "missing: Bread") {
+		t.Fatalf("unexpected FormatCompare basket: %s", basket)
+	}
+	emptyCmp := compact.FormatCompare(compare.CompareReport{Vertical: providers.VerticalFood, Query: "nothing"})
+	if !strings.Contains(emptyCmp, "No matching items found") {
+		t.Fatalf("unexpected empty FormatCompare: %s", emptyCmp)
+	}
+	if compact.EstimateTokens("") != 0 {
+		t.Fatalf("expected 0 tokens for empty string")
 	}
 }
