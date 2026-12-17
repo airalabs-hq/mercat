@@ -387,3 +387,76 @@ func TestPackSpacingUnitPriceClusteringAndRelativeETASort(t *testing.T) {
 		t.Fatalf("expected Tomorrow basket (flipkart) to win shopping basket sort_by=eta over 3 days (amazon), got %+v", rep4ETA.Basket)
 	}
 }
+
+func TestWirelessGenGuardIndianPluralsAndAuthHintNotes(t *testing.T) {
+	// 1. "5G" / "4G" smartphones & routers MUST NOT parse as 5g/4g grocery packs!
+	for _, title := range []string{"Samsung Galaxy S24 5G", "Redmi Note 13 4G", "TP-Link Archer 5G Router"} {
+		if spec, ok := compare.ParsePackUnit("", title); ok {
+			t.Fatalf("wireless generation token misparsed as pack weight for %q: %+v", title, spec)
+		}
+	}
+	// Lowercase grocery saffron 5g MUST still parse as 0.005 kg!
+	if spec, ok := compare.ParsePackUnit("", "Kashmiri Saffron 5g"); !ok || spec.CanonicalUnit != "kg" || spec.CanonicalQty != 0.005 {
+		t.Fatalf("expected Kashmiri Saffron 5g to parse as 0.005 kg, got ok=%v spec=%+v", ok, spec)
+	}
+	// Indian plurals & Pack of N MUST parse cleanly.
+	for _, tc := range []struct {
+		in   string
+		unit string
+		qty  float64
+	}{
+		{"Amul Milk 2 litres", "L", 2},
+		{"Fortune Oil 2 ltrs", "L", 2},
+		{"Maggi Noodles 4 packs", "pc", 4},
+		{"AA Batteries Pack of 6", "pc", 6},
+		{"TP-Link 5G Mesh Pack of 2", "pc", 2},
+	} {
+		spec, ok := compare.ParsePackUnit("", tc.in)
+		if !ok || spec.CanonicalUnit != tc.unit || spec.CanonicalQty != tc.qty {
+			t.Fatalf("ParsePackUnit(%q) = ok=%v spec=%+v, want %v %s", tc.in, ok, spec, tc.qty, tc.unit)
+		}
+	}
+
+	// 2. Samsung Galaxy S24 5G and 4G MUST NOT collapse into the same cluster, and 5G phone MUST have empty UnitLabel.
+	mgr := providers.NewEmptyManager()
+	mgr.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "amazon", DisplayName: "Amazon India", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "amazon", ProviderName: "Amazon India", Vertical: providers.VerticalShopping, ID: "a5g", Name: "Samsung Galaxy S24 5G", PriceINR: 74999, Rating: 4.7, InStock: true},
+		},
+	})
+	mgr.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "flipkart", DisplayName: "Flipkart", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		items: []providers.SearchItem{
+			{ProviderID: "flipkart", ProviderName: "Flipkart", Vertical: providers.VerticalShopping, ID: "f4g", Name: "Samsung Galaxy S24 4G", PriceINR: 54999, Rating: 4.3, InStock: true},
+		},
+	})
+	rep, err := compare.Run(context.Background(), mgr, compare.CompareRequest{
+		Vertical: providers.VerticalShopping, Query: "Samsung Galaxy", SortBy: "rating",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Groups) != 2 {
+		t.Fatalf("expected 5G and 4G phones in separate groups, got %d: %+v", len(rep.Groups), rep.Groups)
+	}
+	if rep.Groups[0].Best.UnitLabel != "" || rep.Groups[1].Best.UnitLabel != "" {
+		t.Fatalf("expected no /kg unit label on smartphones, got %q / %q", rep.Groups[0].Best.UnitLabel, rep.Groups[1].Best.UnitLabel)
+	}
+	if rep.Groups[0].Best.ProviderID != "amazon" {
+		t.Fatalf("expected higher-rated amazon (4.7) first on sort_by=rating, got %+v", rep.Groups[0].Best)
+	}
+
+	// 3. AuthRequiredError.Hint surfaced in ProviderNotes and returned error.
+	mgrErr := providers.NewEmptyManager()
+	mgrErr.Register(&stubProvider{
+		meta: providers.ProviderMeta{ID: "amazon", DisplayName: "Amazon India", Verticals: []providers.Vertical{providers.VerticalShopping}, State: providers.StateConnected},
+		err:  &oauth.AuthRequiredError{ProviderID: "amazon", Reason: "401", Hint: "set MERCAT_AMAZON_TOKEN"},
+	})
+	repErr, err := compare.Run(context.Background(), mgrErr, compare.CompareRequest{
+		Vertical: providers.VerticalShopping, Query: "Laptop",
+	}, nil)
+	if err == nil || !stringContainsFold(err.Error(), "MERCAT_AMAZON_TOKEN") || !stringContainsFold(repErr.ProviderNotes["amazon"], "MERCAT_AMAZON_TOKEN") {
+		t.Fatalf("expected AuthRequiredError.Hint in error & ProviderNotes, err=%v notes=%+v", err, repErr.ProviderNotes)
+	}
+}
