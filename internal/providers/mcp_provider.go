@@ -143,6 +143,21 @@ func (p *MCPProvider) Meta(_ context.Context) ProviderMeta {
 	}
 }
 
+// ResetSession detaches any pooled upstream MCP session so the next call re-handshakes with fresh auth credentials.
+func (p *MCPProvider) ResetSession() {
+	if p.client != nil {
+		p.client.ResetSession()
+	}
+}
+
+// Close closes any persistent upstream MCP session held by this provider.
+func (p *MCPProvider) Close() error {
+	if p.client != nil {
+		return p.client.Close()
+	}
+	return nil
+}
+
 func (p *MCPProvider) Probe(ctx context.Context) (*oauth.ProbeResult, error) {
 	hc := &http.Client{Timeout: 12 * time.Second, Transport: p.baseTransport}
 	return oauth.Discover(ctx, hc, p.spec.Endpoint)
