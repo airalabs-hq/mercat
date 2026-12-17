@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -51,40 +53,69 @@ type ProbeResult struct {
 	DiscoveryError    string                     `json:"discovery_error,omitempty"`
 }
 
-// ParseWWWAuthenticate extracts key="value" parameters from a Bearer WWW-Authenticate header.
+// ParseWWWAuthenticate extracts key="value" parameters from a Bearer challenge inside one or more WWW-Authenticate headers.
+// Handles multi-challenge headers (e.g. `Basic realm="x", Bearer resource_metadata="..."`) and backslash-escaped quotes.
 func ParseWWWAuthenticate(header string) map[string]string {
 	out := make(map[string]string)
 	s := strings.TrimSpace(header)
-	if len(s) >= 6 && strings.EqualFold(s[:6], "Bearer") {
-		s = strings.TrimSpace(s[6:])
+	if s == "" {
+		return out
 	}
-	for len(s) > 0 {
-		eq := strings.IndexByte(s, '=')
-		if eq <= 0 {
+
+	// Locate the Bearer scheme challenge if multiple schemes appear in the same header.
+	s = extractBearerChallenge(s)
+	if s == "" {
+		return out
+	}
+
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == ',') {
+			i++
+		}
+		if i >= len(s) {
 			break
 		}
-		key := strings.ToLower(strings.TrimSpace(s[:eq]))
-		s = strings.TrimSpace(s[eq+1:])
+		keyStart := i
+		for i < len(s) && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != ',' {
+			i++
+		}
+		key := strings.ToLower(strings.TrimSpace(s[keyStart:i]))
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) || s[i] != '=' {
+			// Reached a new auth-scheme token (no '=' after token); stop parsing Bearer params.
+			break
+		}
+		i++ // skip '='
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
 		var val string
-		if strings.HasPrefix(s, `"`) {
-			s = s[1:]
-			end := strings.IndexByte(s, '"')
-			if end < 0 {
-				val = s
-				s = ""
-			} else {
-				val = s[:end]
-				s = strings.TrimLeft(s[end+1:], " ,")
+		if i < len(s) && s[i] == '"' {
+			i++ // skip opening quote
+			var b strings.Builder
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					b.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					break
+				}
+				b.WriteByte(s[i])
+				i++
 			}
+			val = b.String()
 		} else {
-			comma := strings.IndexByte(s, ',')
-			if comma < 0 {
-				val = strings.TrimSpace(s)
-				s = ""
-			} else {
-				val = strings.TrimSpace(s[:comma])
-				s = strings.TrimSpace(s[comma+1:])
+			valStart := i
+			for i < len(s) && s[i] != ',' && s[i] != ' ' && s[i] != '\t' {
+				i++
 			}
+			val = strings.TrimSpace(s[valStart:i])
 		}
 		if key != "" && val != "" {
 			out[key] = val
@@ -93,8 +124,48 @@ func ParseWWWAuthenticate(header string) map[string]string {
 	return out
 }
 
-// ValidateEndpointURL enforces safe HTTP(S) schemes and prevents HTTPS->HTTP downgrades or OS protocol handler abuse.
-// Loopback hosts (127.0.0.1, localhost, ::1) may use http://; all remote hosts must use https://.
+func extractBearerChallenge(header string) string {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			continue
+		}
+		// Match case-insensitive "Bearer" preceded by start-of-string, whitespace, or comma, and followed by whitespace.
+		if i+6 < len(header) && strings.EqualFold(header[i:i+6], "Bearer") {
+			prevOK := i == 0 || header[i-1] == ',' || header[i-1] == ' ' || header[i-1] == '\t'
+			nextOK := header[i+6] == ' ' || header[i+6] == '\t'
+			if prevOK && nextOK {
+				return strings.TrimSpace(header[i+6:])
+			}
+		}
+	}
+	// If no explicit scheme prefix was present (e.g. bare key="value" caller), treat input as raw params unless another scheme precedes it.
+	if idx := strings.IndexByte(header, '='); idx > 0 {
+		firstWord := strings.TrimSpace(header[:idx])
+		if !strings.ContainsAny(firstWord, " \t") {
+			return header
+		}
+	}
+	return ""
+}
+
+// ValidateEndpointURL enforces safe HTTP(S) schemes, blocks link-local/metadata/unspecified IPs, and prevents HTTPS->HTTP downgrades.
+// Loopback hosts (127.0.0.0/8, localhost, ::1) may use http:// unless requireHTTPS is set; all remote hosts must use https://.
 func ValidateEndpointURL(raw string, requireHTTPS bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -102,7 +173,16 @@ func ValidateEndpointURL(raw string, requireHTTPS bool) error {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Hostname())
-	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if host == "" {
+		return fmt.Errorf("invalid endpoint URL %q: empty host", raw)
+	}
+	isLoopback := host == "localhost"
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("refusing link-local or unspecified IP in OAuth URL %q", raw)
+		}
+		isLoopback = ip.IsLoopback()
+	}
 	switch scheme {
 	case "https":
 		return nil
@@ -119,15 +199,40 @@ func ValidateEndpointURL(raw string, requireHTTPS bool) error {
 	}
 }
 
+// safeOAuthHTTPClient clones base with strict CheckRedirect enforcement to prevent HTTPS->HTTP downgrades and SSRF pivots.
+func safeOAuthHTTPClient(base *http.Client, requireHTTPS bool, allowRedirects bool) *http.Client {
+	if base == nil {
+		base = &http.Client{Timeout: 12 * time.Second}
+	}
+	clone := *base
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !allowRedirects {
+			return fmt.Errorf("refusing HTTP redirect on OAuth credential endpoint to %s", req.URL.Redacted())
+		}
+		if len(via) >= 5 {
+			return errors.New("stopped after 5 OAuth discovery redirects")
+		}
+		prev := via[len(via)-1]
+		hopRequireHTTPS := requireHTTPS || strings.EqualFold(prev.URL.Scheme, "https")
+		if err := ValidateEndpointURL(req.URL.String(), hopRequireHTTPS); err != nil {
+			return fmt.Errorf("unsafe redirect target: %w", err)
+		}
+		// Never forward Authorization across different origins on redirects.
+		if !strings.EqualFold(req.URL.Host, prev.URL.Host) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return &clone
+}
+
 // Discover performs standard read-only RFC 9728 + RFC 8414 OAuth discovery for an MCP endpoint.
 func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) (*ProbeResult, error) {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 12 * time.Second}
-	}
 	if err := ValidateEndpointURL(mcpEndpoint, false); err != nil {
 		return nil, err
 	}
 	requireHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(mcpEndpoint)), "https://")
+	safeClient := safeOAuthHTTPClient(httpClient, requireHTTPS, true)
 	res := &ProbeResult{Endpoint: mcpEndpoint}
 
 	// Step 1: Standard unauthenticated MCP initialize probe to inspect WWW-Authenticate challenge.
@@ -148,7 +253,7 @@ func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 
-	resp, err := httpClient.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		res.DiscoveryError = err.Error()
 		return res, err
@@ -157,8 +262,16 @@ func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) 
 	_ = resp.Body.Close()
 
 	res.HTTPStatus = resp.StatusCode
-	res.WWWAuthenticate = resp.Header.Get("WWW-Authenticate")
-	params := ParseWWWAuthenticate(res.WWWAuthenticate)
+	wwwVals := resp.Header.Values("WWW-Authenticate")
+	res.WWWAuthenticate = strings.Join(wwwVals, ", ")
+	params := make(map[string]string)
+	for _, h := range wwwVals {
+		for k, v := range ParseWWWAuthenticate(h) {
+			if _, exists := params[k]; !exists {
+				params[k] = v
+			}
+		}
+	}
 	if rm := strings.TrimSpace(params["resource_metadata"]); rm != "" && ValidateEndpointURL(rm, requireHTTPS) == nil {
 		res.ResourceMetadata = rm
 	}
@@ -171,7 +284,7 @@ func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) 
 			continue
 		}
 		var prm ProtectedResourceMetadata
-		if fetchJSON(ctx, httpClient, u, &prm) == nil && (prm.Resource != "" || len(prm.AuthorizationServers) > 0) {
+		if fetchJSON(ctx, safeClient, u, &prm) == nil && (prm.Resource != "" || len(prm.AuthorizationServers) > 0) {
 			res.ProtectedResource = &prm
 			if res.ResourceMetadata == "" {
 				res.ResourceMetadata = u
@@ -201,7 +314,7 @@ func Discover(ctx context.Context, httpClient *http.Client, mcpEndpoint string) 
 			continue
 		}
 		var asm AuthServerMetadata
-		if fetchJSON(ctx, httpClient, u, &asm) == nil && asm.AuthorizationEndpoint != "" && asm.TokenEndpoint != "" {
+		if fetchJSON(ctx, safeClient, u, &asm) == nil && asm.AuthorizationEndpoint != "" && asm.TokenEndpoint != "" {
 			if ValidateEndpointURL(asm.AuthorizationEndpoint, requireHTTPS) != nil || ValidateEndpointURL(asm.TokenEndpoint, requireHTTPS) != nil {
 				continue
 			}
