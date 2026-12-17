@@ -1,6 +1,6 @@
 BINARY := mercat
 PKG := ./cmd/mercat
-VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | awk 'NF{print;f=1} END{if(!f)print "0.2.0"}')
+VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' | awk 'NF{print;f=1} END{if(!f)print "0.2.1"}')
 LDFLAGS := -s -w -X github.com/airalabs-hq/mercat/internal/version.Version=$(VERSION)
 
 .PHONY: build vet test test-race bench clean release-binaries
