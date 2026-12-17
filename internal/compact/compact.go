@@ -12,8 +12,18 @@ import (
 	"github.com/airalabs-hq/mercat/internal/providers"
 )
 
+var safeTextReplacer = strings.NewReplacer(
+	"\r", " ",
+	"\n", " ",
+	"<", "[",
+	">", "]",
+)
+
 // FormatINR formats rupee values concisely without unnecessary trailing .00.
 func FormatINR(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "₹0"
+	}
 	rounded := math.Round(v*100) / 100
 	if math.Abs(rounded-math.Round(rounded)) < 0.005 {
 		return fmt.Sprintf("₹%.0f", rounded)
@@ -22,12 +32,12 @@ func FormatINR(v float64) string {
 }
 
 func safeText(s string) string {
-	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	// Neutralize angle brackets so untrusted vendor strings can never break out of <mercat_vendor_data>.
-	s = strings.ReplaceAll(s, "<", "[")
-	s = strings.ReplaceAll(s, ">", "]")
-	return firewall.RedactSensitive(s)
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	// Neutralize newlines and angle brackets so untrusted vendor strings can never break out of <mercat_vendor_data>.
+	return firewall.RedactSensitive(safeTextReplacer.Replace(trimmed))
 }
 
 func vegTag(v *bool) string {
