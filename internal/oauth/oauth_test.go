@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -478,5 +479,182 @@ func TestBearerTransport401AfterRefreshYieldsAuthRequiredError(t *testing.T) {
 	var authErr *oauth.AuthRequiredError
 	if !errors.As(err, &authErr) || authErr.ProviderID != "zomato" {
 		t.Fatalf("expected *oauth.AuthRequiredError when refreshed token is still rejected with 401, got %v", err)
+	}
+}
+
+func TestVaultConcurrentFirstBootKeyCreationAndCorruptKeyFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	const workers = 16
+	vaults := make([]*oauth.Vault, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			v, err := oauth.OpenVault(dir)
+			if err != nil {
+				errs <- err
+				return
+			}
+			vaults[idx] = v
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent OpenVault failed: %v", err)
+	}
+	if err := vaults[0].SaveToken(oauth.TokenRecord{
+		ProviderID:  "zepto",
+		AccessToken: "shared_key_token_123456",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < workers; i++ {
+		got, ok := vaults[i].GetToken("zepto", "")
+		if !ok || got.AccessToken != "shared_key_token_123456" {
+			t.Fatalf("worker %d failed to decrypt vault saved by worker 0 (key divergence!): ok=%v rec=%+v", i, ok, got)
+		}
+	}
+	if summaries := vaults[0].ListSummaries(time.Now().UTC()); len(summaries) != 1 || !strings.HasPrefix(summaries[0].TokenPrefix, "shared") {
+		t.Fatalf("unexpected ListSummaries: %+v", summaries)
+	}
+
+	// Corrupt .vault.key while vault.json.enc exists MUST fail closed (never overwrite key).
+	if err := os.WriteFile(filepath.Join(dir, ".vault.key"), []byte("not-a-valid-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oauth.OpenVault(dir); err == nil {
+		t.Fatalf("expected corrupt .vault.key with existing vault.json.enc to fail closed")
+	}
+}
+
+func TestOAuthSecurityRedirectSSRFCallbackAntiDoSAndMultiHeaderWWWAuth(t *testing.T) {
+	// 1. ValidateEndpointURL rejects link-local / cloud metadata / unspecified IPs and allows IPv6 loopback.
+	for _, bad := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"https://169.254.169.254/token",
+		"http://0.0.0.0:8080/oauth",
+		"http://[::]:8080/oauth",
+	} {
+		if err := oauth.ValidateEndpointURL(bad, false); err == nil {
+			t.Fatalf("expected ValidateEndpointURL(%q) to fail", bad)
+		}
+	}
+	if err := oauth.ValidateEndpointURL("http://[::1]:8080/mcp", false); err != nil {
+		t.Fatalf("expected IPv6 loopback allowed when !requireHTTPS: %v", err)
+	}
+
+	// 2. ParseWWWAuthenticate handles multi-challenge headers and escaped quotes.
+	hdr := `Basic realm="fallback", Bearer realm="api", resource_metadata="https://mcp.example/.well-known/oauth-protected-resource", scope="read \"orders\""`
+	params := oauth.ParseWWWAuthenticate(hdr)
+	if params["resource_metadata"] != "https://mcp.example/.well-known/oauth-protected-resource" || params["scope"] != `read "orders"` {
+		t.Fatalf("unexpected ParseWWWAuthenticate result: %+v", params)
+	}
+
+	// 3. Token & DCR POSTs MUST refuse 307 redirects (no credential forwarding).
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+	if _, err := oauth.RegisterDynamicClient(context.Background(), redirSrv.Client(), redirSrv.URL, redirSrv.URL+"/register", "http://127.0.0.1:9999/cb"); err == nil {
+		t.Fatalf("expected RegisterDynamicClient to reject 307 redirect")
+	}
+	if _, err := oauth.ExchangeCode(context.Background(), redirSrv.Client(), redirSrv.URL+"/token", "cid", "", "code", "http://127.0.0.1:9999/cb", "ver", ""); err == nil {
+		t.Fatalf("expected ExchangeCode to reject 307 redirect")
+	}
+
+	// 4. Discover rejects redirect to link-local metadata IP AND parses multi-header WWW-Authenticate.
+	var base string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ssrf":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusFound)
+		case "/mcp":
+			w.Header().Add("WWW-Authenticate", `Basic realm="ignored"`)
+			w.Header().Add("WWW-Authenticate", `Bearer resource_metadata="`+base+`/.well-known/oauth-protected-resource", scope="mcp:read"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/.well-known/oauth-protected-resource":
+			_ = json.NewEncoder(w).Encode(oauth.ProtectedResourceMetadata{
+				Resource:             base,
+				AuthorizationServers: []string{base},
+			})
+		case "/.well-known/oauth-authorization-server":
+			_ = json.NewEncoder(w).Encode(oauth.AuthServerMetadata{
+				Issuer:                        base,
+				AuthorizationEndpoint:         base + "/authorize",
+				TokenEndpoint:                 base + "/token",
+				RegistrationEndpoint:          base + "/register",
+				CodeChallengeMethodsSupported: []string{"S256"},
+			})
+		case "/register":
+			_ = json.NewEncoder(w).Encode(map[string]string{"client_id": "cli_antidos"})
+		case "/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok_survived_dos", "expires_in": 3600})
+		}
+	}))
+	defer srv.Close()
+	base = srv.URL
+
+	if _, err := oauth.Discover(context.Background(), srv.Client(), base+"/ssrf"); err == nil {
+		t.Fatalf("expected Discover to reject redirect to 169.254.169.254")
+	}
+	probe, err := oauth.Discover(context.Background(), srv.Client(), base+"/mcp")
+	if err != nil || probe.ChallengeScope != "mcp:read" || probe.AuthServer == nil {
+		t.Fatalf("expected multi-header WWW-Authenticate discovery to succeed, err=%v probe=%+v", err, probe)
+	}
+
+	// 5. Loopback /callback anti-DoS: spoofed state mismatch and unauthenticated ?error= MUST NOT abort the real user login!
+	v, err := oauth.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa, err := oauth.StartLoopbackAuth(context.Background(), v, srv.Client(), oauth.ConnectOptions{
+		ProviderID:  "zepto",
+		DisplayName: "Zepto",
+		Endpoint:    base + "/mcp",
+		NoBrowser:   true,
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pa.Cancel()
+	u, _ := url.Parse(pa.AuthURL)
+	redir := u.Query().Get("redirect_uri")
+	realState := u.Query().Get("state")
+
+	// Attacker hits callback with wrong state and fake error -> both return 400 and leave session alive!
+	for _, attack := range []string{
+		redir + "?state=attacker_wrong&code=fake",
+		redir + "?error=access_denied&error_description=spoofed",
+	} {
+		resp, gErr := http.Get(attack)
+		if gErr != nil {
+			t.Fatalf("attack probe failed unexpectedly: %v", gErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", attack, resp.StatusCode)
+		}
+	}
+
+	// Legitimate user callback with exact state STILL completes login cleanly!
+	resp, err := http.Get(redir + "?code=real_code&state=" + realState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on legitimate callback after spoofed probes, got %d", resp.StatusCode)
+	}
+	comp := <-pa.Done
+	if comp.Err != nil || comp.Token.AccessToken != "tok_survived_dos" {
+		t.Fatalf("expected OAuth login to survive spoofed callback probes, got %+v", comp)
 	}
 }
