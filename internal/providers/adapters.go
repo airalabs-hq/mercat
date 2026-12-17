@@ -71,6 +71,7 @@ type PluggableAdapter struct {
 	spec       PluggableAdapterSpec
 	delegate   *MCPProvider
 	endpoint   string
+	cfgHint    string
 	note       string
 	invalidErr error
 }
@@ -101,13 +102,15 @@ func NewPluggableAdapter(spec PluggableAdapterSpec, dataDir string, vault *oauth
 
 	if ep == "" {
 		return &PluggableAdapter{
-			spec: spec,
-			note: fmt.Sprintf("Pluggable adapter slot (not configured; set %s or %s)", spec.EnvEndpoint, cfgHint),
+			spec:    spec,
+			cfgHint: cfgHint,
+			note:    fmt.Sprintf("Pluggable adapter slot (not configured; set %s or %s)", spec.EnvEndpoint, cfgHint),
 		}
 	}
 	if err := oauth.ValidateEndpointURL(ep, false); err != nil {
 		return &PluggableAdapter{
 			spec:       spec,
+			cfgHint:    cfgHint,
 			note:       fmt.Sprintf("Invalid adapter endpoint %q: %v", ep, err),
 			invalidErr: fmt.Errorf("%s adapter endpoint invalid: %w", spec.ID, err),
 		}
@@ -129,6 +132,7 @@ func NewPluggableAdapter(spec PluggableAdapterSpec, dataDir string, vault *oauth
 		spec:     spec,
 		delegate: NewMCPProvider(mcpSpec, nil, cache, baseTransport),
 		endpoint: ep,
+		cfgHint:  cfgHint,
 		note:     "Pluggable external MCP adapter configured",
 	}
 }
@@ -152,7 +156,26 @@ func (a *PluggableAdapter) unconfiguredErr() error {
 	if a.invalidErr != nil {
 		return a.invalidErr
 	}
-	return fmt.Errorf("%s %w; set %s or configure ~/.mercat/adapters.json", a.spec.ID, ErrAdapterNotConfigured, a.spec.EnvEndpoint)
+	hint := a.cfgHint
+	if hint == "" {
+		hint = "~/.mercat/adapters.json"
+	}
+	return fmt.Errorf("%s %w; set %s or configure %s", a.spec.ID, ErrAdapterNotConfigured, a.spec.EnvEndpoint, hint)
+}
+
+// ResetSession detaches any pooled upstream MCP session on the underlying adapter client.
+func (a *PluggableAdapter) ResetSession() {
+	if a.delegate != nil {
+		a.delegate.ResetSession()
+	}
+}
+
+// Close closes any underlying pooled MCP client session.
+func (a *PluggableAdapter) Close() error {
+	if a.delegate != nil {
+		return a.delegate.Close()
+	}
+	return nil
 }
 
 func (a *PluggableAdapter) Meta(ctx context.Context) ProviderMeta {
