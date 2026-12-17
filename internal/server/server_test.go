@@ -182,6 +182,16 @@ func startMockUpstreamMCP(t testing.TB, provider string, basePrice float64, delF
 		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: `{"booking_id":"bk_101","venue_name":"Toit Brewpub","status":"confirmed"}`}}}, nil
 	})
 
+	srv.AddTool(&sdkmcp.Tool{
+		Name:        "list_orders",
+		Description: "List active and recent orders",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`),
+	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{
+			Text: `{"orders":[{"order_id":"ord_77","restaurant_name":"Meghana Foods","status":"preparing","total_inr":340,"eta_mins":18,"items_brief":"1x Biryani"}]}`,
+		}}}, nil
+	})
+
 	h := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server { return srv }, &sdkmcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer up_tok" {
@@ -266,6 +276,7 @@ func TestEndToEndCompareFirewallACPAndModeIsolation(t *testing.T) {
 
 	tokens := server.Tokens{Full: "mcr_full_test_tok", ReadOnly: "mcr_ro_test_tok"}
 	svc := server.New(mgr, fw, tokens, dir)
+	defer svc.Close()
 	ts := httptest.NewServer(svc.Handler())
 	defer ts.Close()
 	ctx := context.Background()
@@ -431,6 +442,7 @@ func TestAdversarialCheckoutSpoofCartTamperFailClosedDineinAndACPReject(t *testi
 
 	tokens := server.Tokens{Full: "mcr_adv_full", ReadOnly: "mcr_adv_ro"}
 	svc := server.New(mgr, fw, tokens, dir)
+	defer svc.Close()
 	ts := httptest.NewServer(svc.Handler())
 	defer ts.Close()
 	ctx := context.Background()
@@ -677,6 +689,7 @@ func BenchmarkServerHotPaths(b *testing.B) {
 
 	tokens := server.Tokens{Full: "mcr_bench_full", ReadOnly: "mcr_bench_ro"}
 	svc := server.New(mgr, fw, tokens, dir)
+	defer svc.Close()
 	ts := httptest.NewServer(svc.Handler())
 	defer ts.Close()
 
@@ -699,5 +712,218 @@ func BenchmarkServerHotPaths(b *testing.B) {
 			}
 			b.ReportMetric(float64(lastBytes), "wire_B")
 		})
+	}
+}
+
+func TestServerHealthzProfileHashTruncationBoundaryResourcesPromptsAndTools(t *testing.T) {
+	dir := t.TempDir()
+	vault, _ := oauth.OpenVault(dir)
+	cache, _ := mcpclient.OpenSchemaCache(dir)
+	fw, _ := firewall.Open(dir)
+
+	// Huge upstream menu & huge error to verify capPayload closes </mercat_vendor_data> and errResult is bounded.
+	hugeSrv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "huge", Version: "1.0"}, nil)
+	hugeSrv.AddTool(&sdkmcp.Tool{
+		Name:        "get_menu",
+		Description: "Get huge restaurant menu",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"restaurant_id":{"type":"string"}}}`),
+	}, func(_ context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		var args map[string]any
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		if args["restaurant_id"] == "err_huge" {
+			return &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: strings.Repeat("E", 9000)}},
+			}, nil
+		}
+		items := make([]map[string]any, 0, 200)
+		for i := 0; i < 200; i++ {
+			items = append(items, map[string]any{
+				"id":          "m" + strings.Repeat("0", 3),
+				"name":        "Signature Special Dish " + strings.Repeat("A", 80),
+				"description": strings.Repeat("tasty ", 20),
+				"price_inr":   250,
+				"in_stock":    true,
+			})
+		}
+		b, _ := json.Marshal(map[string]any{"restaurant_name": "Giant Kitchen", "items": items})
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(b)}}}, nil
+	})
+	hugeH := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server { return hugeSrv }, &sdkmcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	hugeTS := httptest.NewServer(hugeH)
+	defer hugeTS.Close()
+
+	stSwiggy := &mockUpstream{cartTotal: 340}
+	tsSwiggy := startMockUpstreamMCP(t, "swiggy_food", 330, 29, 24, stSwiggy)
+	defer tsSwiggy.Close()
+	_ = vault.SaveToken(oauth.TokenRecord{ProviderID: "swiggy_food", AccessToken: "up_tok", ExpiresAt: time.Now().Add(time.Hour)})
+
+	mgr := providers.NewEmptyManager()
+	mgr.Register(providers.NewMCPProvider(providers.ProviderSpec{
+		ID: "swiggy_food", DisplayName: "Swiggy Food", Verticals: []providers.Vertical{providers.VerticalFood},
+		Endpoint: tsSwiggy.URL, Official: true,
+	}, vault, cache, tsSwiggy.Client().Transport))
+	mgr.Register(providers.NewMCPProvider(providers.ProviderSpec{
+		ID: "zepto", DisplayName: "Zepto", Verticals: []providers.Vertical{providers.VerticalGrocery},
+		Endpoint: hugeTS.URL, Official: true, OptionalAuth: true,
+	}, nil, cache, hugeTS.Client().Transport))
+
+	tokens := server.Tokens{Full: "mcr_cov_full", ReadOnly: "mcr_cov_ro"}
+	svc := server.New(mgr, fw, tokens, dir)
+	defer svc.Close()
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+	ctx := context.Background()
+
+	// 1. /healthz exposes non-sensitive profile_hash matching server.ProfileHash(dir).
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("/healthz failed: err=%v resp=%v", err, resp)
+	}
+	var hz map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&hz)
+	_ = resp.Body.Close()
+	if hz["profile_hash"] != server.ProfileHash(dir) || len(server.ProfileHash(dir)) != 16 {
+		t.Fatalf("unexpected /healthz profile_hash: got %v want %s", hz["profile_hash"], server.ProfileHash(dir))
+	}
+
+	// 2. Truncated >12KB payload MUST keep <mercat_vendor_data> balanced and closed!
+	hugeMenuRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_catalog", map[string]any{
+		"provider": "zepto", "vendor_id": "v_big", "limit": 60,
+	})
+	hugeTxt := extractText(hugeMenuRes)
+	if err != nil || hugeMenuRes.IsError {
+		t.Fatalf("mercat_catalog huge menu failed: err=%v body=%s", err, hugeTxt)
+	}
+	if !strings.Contains(hugeTxt, "[truncated at 12KB") || !strings.HasSuffix(hugeTxt, "</mercat_vendor_data>") {
+		t.Fatalf("expected truncated payload to close </mercat_vendor_data>, tail=%q", hugeTxt[max(0, len(hugeTxt)-120):])
+	}
+	if strings.Count(hugeTxt, "<mercat_vendor_data>") != strings.Count(hugeTxt, "</mercat_vendor_data>") {
+		t.Fatalf("unbalanced <mercat_vendor_data> tags after truncation")
+	}
+
+	// 3. Huge upstream error MUST be capped at <= 4100 runes by errResult.
+	hugeErrRes, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_catalog", map[string]any{
+		"provider": "zepto", "vendor_id": "err_huge",
+	})
+	hugeErrTxt := extractText(hugeErrRes)
+	if err != nil || !hugeErrRes.IsError || len([]rune(hugeErrTxt)) > 4100 || !strings.Contains(hugeErrTxt, "truncated") {
+		t.Fatalf("expected capped error output, len=%d body_tail=%q", len([]rune(hugeErrTxt)), hugeErrTxt[max(0, len(hugeErrTxt)-80):])
+	}
+
+	// 4. Exercise mercat_search, mercat_orders, mercat_status(refresh=true), mercat_cart(view), mercat_firewall(lock/block).
+	if res, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_search", map[string]any{"vertical": "food", "query": "Biryani"}); err != nil || res.IsError || !strings.Contains(extractText(res), "Meghana") {
+		t.Fatalf("mercat_search failed: err=%v body=%s", err, extractText(res))
+	}
+	if res, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_orders", map[string]any{"active_only": true}); err != nil || res.IsError || !strings.Contains(extractText(res), "ord_77") {
+		t.Fatalf("mercat_orders failed: err=%v body=%s", err, extractText(res))
+	}
+	if res, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_status", map[string]any{"refresh": true}); err != nil || res.IsError || !strings.Contains(extractText(res), "MERCAT") {
+		t.Fatalf("mercat_status(refresh=true) failed: err=%v body=%s", err, extractText(res))
+	}
+	if res, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_cart", map[string]any{"provider": "swiggy_food", "action": "view"}); err != nil || res.IsError || !strings.Contains(extractText(res), "CART [swiggy_food]") {
+		t.Fatalf("mercat_cart(view) failed: err=%v body=%s", err, extractText(res))
+	}
+
+	// 5. Exercise all 4 MCP resources.
+	for _, uri := range []string{"mercat://status", "mercat://providers", "mercat://firewall", "mercat://carts"} {
+		txt, rErr := server.ReadResource(ctx, ts.URL+"/mcp", tokens.Full, uri)
+		if rErr != nil || strings.TrimSpace(txt) == "" {
+			t.Fatalf("ReadResource(%s) failed: err=%v txt=%q", uri, rErr, txt)
+		}
+	}
+
+	// 6. Exercise all 4 MCP prompts via live JSON-RPC prompts/get.
+	for _, tc := range []struct {
+		name string
+		args map[string]string
+	}{
+		{"order_best_price", map[string]string{"query": "Biryani", "area": "Indiranagar"}},
+		{"grocery_basket_compare", map[string]string{"items": "Milk,Eggs", "area": "560038"}},
+		{"shop_best_deal", map[string]string{"query": "Headphones"}},
+		{"book_dinner_table", map[string]string{"venue": "Toit", "date": "2026-12-20", "party_size": "4"}},
+	} {
+		out := postRawRPC(t, ts.URL+"/mcp", tokens.Full, map[string]any{
+			"jsonrpc": "2.0", "id": 10, "method": "prompts/get",
+			"params": map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		if !strings.Contains(string(out), "mercat_compare") {
+			t.Fatalf("prompt %s unexpected response: %s", tc.name, string(out))
+		}
+	}
+
+	// 7. Tighten-only MCP firewall lock & block_provider.
+	if res, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_firewall", map[string]any{"action": "block_provider", "provider": "zepto"}); err != nil || res.IsError || !strings.Contains(extractText(res), "Blocked providers: zepto") {
+		t.Fatalf("mercat_firewall(block_provider) failed: err=%v body=%s", err, extractText(res))
+	}
+	if res, err := server.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "mercat_firewall", map[string]any{"action": "lock"}); err != nil || res.IsError || !strings.Contains(extractText(res), "mode=locked") {
+		t.Fatalf("mercat_firewall(lock) failed: err=%v body=%s", err, extractText(res))
+	}
+}
+
+func TestRunStdioProxyRecoversFromCrossProfile401PortCollision(t *testing.T) {
+	// Default profile daemon occupies initial port and rejects work profile's token with HTTP 401.
+	defaultDir := t.TempDir()
+	defaultFW, _ := firewall.Open(defaultDir)
+	defaultSvc := server.New(providers.NewEmptyManager(), defaultFW, server.Tokens{Full: "mcr_default_tok", ReadOnly: "mcr_ro_default"}, defaultDir)
+	defer defaultSvc.Close()
+	defaultTS := httptest.NewServer(defaultSvc.Handler())
+	defer defaultTS.Close()
+
+	// Work profile daemon lives on a separate loopback port and accepts workTok.
+	workDir := t.TempDir()
+	workFW, _ := firewall.Open(workDir)
+	workTok := "mcr_work_profile_tok"
+	workSvc := server.New(providers.NewEmptyManager(), workFW, server.Tokens{Full: workTok, ReadOnly: "mcr_ro_work"}, workDir)
+	defer workSvc.Close()
+	workTS := httptest.NewServer(workSvc.Handler())
+	defer workTS.Close()
+
+	ensureCalls := 0
+	var stdioOut bytes.Buffer
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":88,"method":"tools/list","params":{}}` + "\n")
+	err := server.RunStdioProxy(
+		context.Background(),
+		func() string { return defaultTS.URL + "/mcp" },
+		func() (string, error) {
+			ensureCalls++
+			return workTS.URL + "/mcp", nil
+		},
+		func() string { return workTok },
+		workTok,
+		in,
+		&stdioOut,
+	)
+	if err != nil {
+		t.Fatalf("RunStdioProxy failed: %v", err)
+	}
+	if ensureCalls != 1 || !strings.Contains(stdioOut.String(), `"id":88`) || !strings.Contains(stdioOut.String(), `"mercat_compare"`) {
+		t.Fatalf("expected stdio proxy to recover from cross-profile 401 via ensureDaemon, ensureCalls=%d out=%s", ensureCalls, stdioOut.String())
+	}
+
+	// If ensureDaemon returns the SAME endpoint (genuinely invalid token on same daemon), it MUST NOT retry blindly.
+	var samePostCount int
+	badTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		samePostCount++
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid token"}`))
+	}))
+	defer badTS.Close()
+
+	var badOut bytes.Buffer
+	err = server.RunStdioProxy(
+		context.Background(),
+		func() string { return badTS.URL + "/mcp" },
+		func() (string, error) { return badTS.URL + "/mcp", nil },
+		nil,
+		"mcr_wrong",
+		strings.NewReader(`{"jsonrpc":"2.0","id":89,"method":"tools/list","params":{}}`+"\n"),
+		&badOut,
+	)
+	if err != nil {
+		t.Fatalf("RunStdioProxy unexpected error: %v", err)
+	}
+	if samePostCount != 1 || !strings.Contains(badOut.String(), "daemon HTTP 401") {
+		t.Fatalf("expected single POST and clean 401 error when endpoint unchanged, posts=%d out=%s", samePostCount, badOut.String())
 	}
 }
